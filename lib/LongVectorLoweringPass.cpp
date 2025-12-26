@@ -105,6 +105,8 @@ Function *getIntrinsicScalarVersion(Function &Intrinsic) {
   case Intrinsic::log:
   case Intrinsic::smax:
   case Intrinsic::umax:
+  case Intrinsic::smin:
+  case Intrinsic::umin:
   case Intrinsic::pow:
   case Intrinsic::rint:
   case Intrinsic::sin:
@@ -209,8 +211,10 @@ Function *getBIFScalarVersion(Function &Builtin) {
   case clspv::Builtins::kAsinh:
   case clspv::Builtins::kAsinpi:
   case clspv::Builtins::kAtan2:
+  case clspv::Builtins::kAtan2pi:
   case clspv::Builtins::kAtan:
   case clspv::Builtins::kAtanh:
+  case clspv::Builtins::kAtanpi:
   case clspv::Builtins::kCeil:
   case clspv::Builtins::kClamp:
   case clspv::Builtins::kClspvFract:
@@ -314,7 +318,6 @@ Function *getBIFScalarVersion(Function &Builtin) {
 
   if (ScalarFn == nullptr) {
     ScalarFn = Function::Create(FunctionTy, Builtin.getLinkage(), ScalarName);
-    ScalarFn->setIsNewDbgInfoFormat(true);
     ScalarFn->setCallingConv(Builtin.getCallingConv());
     ScalarFn->copyAttributesFrom(&Builtin);
 
@@ -512,7 +515,6 @@ Function *createFunctionWithMappedTypes(Function &F,
   assert(!F.isVarArg() && "varargs not supported");
 
   auto *Wrapper = Function::Create(EquivalentFunctionTy, F.getLinkage());
-  Wrapper->setIsNewDbgInfoFormat(true);
   Wrapper->takeName(&F);
   Wrapper->setCallingConv(F.getCallingConv());
   Wrapper->copyAttributesFrom(&F);
@@ -595,7 +597,6 @@ Value *convertOpAnyOrAllOperation(CallInst &VectorCall,
         FunctionType::get(VectorCall.getFunctionType()->getReturnType(),
                           ParamTys, false),
         OpAnyOrAllInitialFunction->getLinkage(), OpAnyOrAllFunctionName);
-    OpAnyOrAllFunction->setIsNewDbgInfoFormat(true);
 
     OpAnyOrAllFunction->setCallingConv(
         OpAnyOrAllInitialFunction->getCallingConv());

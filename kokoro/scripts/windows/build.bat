@@ -26,15 +26,12 @@ set PATH=c:\cmake-3.31.2\bin;%PATH%
 set PATH=c:\Python312;%PATH%
 
 cd %SRC%
-python utils/fetch_sources.py
+python utils/fetch_sources.py --ci
 
 :: #########################################
 :: set up msvc build env
 :: #########################################
-if %VS_VERSION% == 2019 (
-  set GENERATOR="Visual Studio 16 2019"
-  echo "Using VS 2019..."
-) else if %VS_VERSION% == 2022 (
+if %VS_VERSION% == 2022 (
   set GENERATOR="Visual Studio 17 2022"
   echo "Using VS 2022..."
 )
@@ -53,7 +50,7 @@ if "%KOKORO_GITHUB_COMMIT%." == "." (
   set BUILD_SHA=%KOKORO_GITHUB_COMMIT%
 )
 
-cmake -G%GENERATOR% -DCMAKE_BUILD_TYPE=%BUILD_TYPE% -DLLVM_TARGETS_TO_BUILD="" .. -Thost=x64
+cmake -G%GENERATOR% -DCMAKE_BUILD_TYPE=%BUILD_TYPE% .. -Thost=x64
 
 if %ERRORLEVEL% GEQ 1 exit /b %ERRORLEVEL%
 
