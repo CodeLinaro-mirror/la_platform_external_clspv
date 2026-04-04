@@ -18,7 +18,6 @@
 #include "clang/Frontend/FrontendPluginRegistry.h"
 #include "clang/Frontend/TextDiagnosticPrinter.h"
 #include "clang/Lex/PreprocessorOptions.h"
-#include "llvm/ADT/FloatingPointMode.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/LLVMContext.h"
@@ -310,8 +309,6 @@ int SetCompilerInstanceOptions(
     instance.getLangOpts().NativeHalfType = true;
     instance.getLangOpts().NativeHalfArgsAndReturns = true;
   }
-  instance.getCodeGenOpts().FPDenormalMode = llvm::DenormalMode::getDynamic();
-  instance.getCodeGenOpts().FP32DenormalMode = llvm::DenormalMode::getDynamic();
   instance.getCodeGenOpts().StackRealignment = true;
   instance.getCodeGenOpts().SimplifyLibCalls = false;
   instance.getCodeGenOpts().EmitOpenCLArgMetadata = false;
@@ -648,10 +645,8 @@ int RunPassPipeline(llvm::Module &M, llvm::raw_svector_ostream *binaryStream) {
     // See https://github.com/google/clspv/issues/71
     pm.addPass(clspv::HideConstantLoadsPass());
 
-    pm.addPass(clspv::StructurizeGEPPass());
     pm.addPass(
         llvm::createModuleToFunctionPassAdaptor(llvm::InstCombinePass()));
-    pm.addPass(clspv::DestructurizeGEPPass());
 
     pm.addPass(clspv::InlineFuncWithImageMetadataGetterPass());
     pm.addPass(clspv::InlineFuncWithPointerBitCastArgPass());
@@ -676,21 +671,17 @@ int RunPassPipeline(llvm::Module &M, llvm::raw_svector_ostream *binaryStream) {
 
     // InstructionCombining pass folds bitcast and gep instructions which are
     // not supported by Vulkan SPIR-V.
-    pm.addPass(clspv::StructurizeGEPPass());
     pm.addPass(
         llvm::createModuleToFunctionPassAdaptor(llvm::InstCombinePass()));
-    pm.addPass(clspv::DestructurizeGEPPass());
 
     pm.addPass(llvm::createModuleToFunctionPassAdaptor(
         llvm::InferAddressSpacesPass(clspv::AddressSpace::Generic)));
-    pm.addPass(clspv::StructurizeGEPPass());
   });
 
   // Run the following passes after the default LLVM pass pipeline.
   pb.registerOptimizerLastEPCallback([binaryStream](llvm::ModulePassManager &pm,
                                                     llvm::OptimizationLevel,
                                                     llvm::ThinOrFullLTOPhase) {
-    pm.addPass(clspv::DestructurizeGEPPass());
     // No point attempting to handle freeze currently so strip them from the
     // IR.
     pm.addPass(clspv::StripFreezePass());
@@ -1152,6 +1143,7 @@ ProgramToModule(llvm::LLVMContext &context,
 
   clang::DiagnosticConsumer *const consumer =
       instance.getDiagnostics().getClient();
+  consumer->finish();
 
   auto num_warnings = consumer->getNumWarnings();
   auto num_errors = consumer->getNumErrors();

@@ -372,7 +372,7 @@ Value *clspv::ThreeElementVectorLoweringPass::visitConstant(Constant &Cst) {
     return dyn_cast<Value>(&Cst);
   }
 
-  if (Cst.isNullValue()) {
+  if (Cst.isZeroValue()) {
     return Constant::getNullValue(EquivalentTy);
   }
 

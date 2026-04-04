@@ -420,18 +420,6 @@ struct SPIRVProducerPassImpl {
   // Lookup or create pointer type.
   //
   // Returns the SPIRVID of the pointer type.
-  // Return the pointer address space of |v|. If |v| is in
-  // GlobalConstArgumentSet, then the address space is ModuleScopePrivate.
-  unsigned GetPointerAddressSpace(Value *v) {
-    if (v->getType()->isPointerTy()) {
-      if (getGlobalConstArgSet().count(v)) {
-        return AddressSpace::ModuleScopePrivate;
-      }
-      return v->getType()->getPointerAddressSpace();
-    }
-    return 0;
-  }
-
   SPIRVID getSPIRVPointerType(Type *PtrTy, Type *DataTy);
 
   // Lookup or create function type.
@@ -453,11 +441,11 @@ struct SPIRVProducerPassImpl {
   // Returns SPIRVID once it has been created.
   SPIRVID getSPIRVType(Type *Ty, bool needs_layout);
   SPIRVID getSPIRVType(Type *Ty);
-  SPIRVID getSPIRVConstant(Constant *Cst, Type *TyHint = nullptr);
+  SPIRVID getSPIRVConstant(Constant *Cst);
   SPIRVID getSPIRVInt32Constant(uint32_t CstVal);
   SPIRVID getSPIRVInt64Constant(uint64_t CstVal);
   // Lookup SPIRVID of llvm::Value, may create Constant.
-  SPIRVID getSPIRVValue(Value *V, Type *TyHint = nullptr);
+  SPIRVID getSPIRVValue(Value *V);
 
   bool PointerRequiresLayout(unsigned aspace);
   bool UntypedPointerStorageClass(spv::StorageClass sc);
@@ -654,7 +642,7 @@ struct SPIRVProducerPassImpl {
   SPIRVID ChangeLayout(SPIRVID object, Type *type, bool removeLayout);
 
 private:
-  std::unique_ptr<Module> module;
+  Module *module;
 
   // Set of Capabilities required
   CapabilitySetType CapabilitySet;
@@ -880,7 +868,7 @@ bool SPIRVProducerPassImpl::runOnModule(Module &M) {
   // yet create a new SPIRVProducer for every module.. For now only
   // allow 1 call.
   assert(module == nullptr);
-  module = CloneModule(M);
+  module = &M;
   if (ShowProducerIR) {
     llvm::outs() << *module << "\n";
   }
@@ -2399,7 +2387,7 @@ SPIRVID SPIRVProducerPassImpl::getSPIRVInt32Constant(uint32_t CstVal) {
   return getSPIRVValue(Cst);
 }
 
-SPIRVID SPIRVProducerPassImpl::getSPIRVConstant(Constant *C, Type *TyHint) {
+SPIRVID SPIRVProducerPassImpl::getSPIRVConstant(Constant *C) {
   ValueMapType &VMap = getValueMap();
   const bool hack_undef = clspv::Option::HackUndef();
 
@@ -2426,7 +2414,7 @@ SPIRVID SPIRVProducerPassImpl::getSPIRVConstant(Constant *C, Type *TyHint) {
 
   if (Cst->getType()->isPointerTy()) {
     auto *inferred_ty =
-        clspv::InferType(Cst, Cst->getContext(), &InferredTypeCache, TyHint);
+        clspv::InferType(Cst, Cst->getContext(), &InferredTypeCache);
     Ops << getSPIRVPointerType(Cst->getType(), inferred_ty);
   } else {
     Ops << Cst->getType();
@@ -2593,14 +2581,14 @@ SPIRVID SPIRVProducerPassImpl::getSPIRVConstant(Constant *C, Type *TyHint) {
   return RID;
 }
 
-SPIRVID SPIRVProducerPassImpl::getSPIRVValue(Value *V, Type *TyHint) {
+SPIRVID SPIRVProducerPassImpl::getSPIRVValue(Value *V) {
   auto II = ValueMap.find(V);
   if (II != ValueMap.end()) {
     assert(II->second.isValid());
     return II->second;
   }
   if (Constant *Cst = dyn_cast<Constant>(V)) {
-    return getSPIRVConstant(Cst, TyHint);
+    return getSPIRVConstant(Cst);
   } else {
     llvm_unreachable("Variable not found");
   }
@@ -2914,7 +2902,7 @@ void SPIRVProducerPassImpl::GenerateGlobalVar(GlobalVariable &GV) {
       // Ops[1] : Constant size for x/y/z dimension (Literal Number).
 
       // Allocate spec constants for workgroup size.
-      clspv::AddWorkgroupSpecConstants(module.get());
+      clspv::AddWorkgroupSpecConstants(module);
 
       SPIRVOperandVec Ops;
       SPIRVID result_type_id = getSPIRVType(
@@ -2973,7 +2961,7 @@ void SPIRVProducerPassImpl::GenerateGlobalVar(GlobalVariable &GV) {
     // Ops[0] : target
     // Ops[1] : decoration
     // Ops[2] : SpecId
-    auto spec_id = AllocateSpecConstant(module.get(), SpecConstant::kWorkDim);
+    auto spec_id = AllocateSpecConstant(module, SpecConstant::kWorkDim);
     Ops.clear();
     Ops << InitializerID << spv::DecorationSpecId << spec_id;
 
@@ -3008,18 +2996,17 @@ void SPIRVProducerPassImpl::GenerateGlobalVar(GlobalVariable &GV) {
     // Ops[1] : decoration
     // Ops[2] : SpecId
     //
-    auto spec_id =
-        AllocateSpecConstant(module.get(), SpecConstant::kGlobalOffsetX);
+    auto spec_id = AllocateSpecConstant(module, SpecConstant::kGlobalOffsetX);
     Ops.clear();
     Ops << x_id << spv::DecorationSpecId << spec_id;
     addSPIRVInst<kAnnotations>(spv::OpDecorate, Ops);
 
-    spec_id = AllocateSpecConstant(module.get(), SpecConstant::kGlobalOffsetY);
+    spec_id = AllocateSpecConstant(module, SpecConstant::kGlobalOffsetY);
     Ops.clear();
     Ops << y_id << spv::DecorationSpecId << spec_id;
     addSPIRVInst<kAnnotations>(spv::OpDecorate, Ops);
 
-    spec_id = AllocateSpecConstant(module.get(), SpecConstant::kGlobalOffsetZ);
+    spec_id = AllocateSpecConstant(module, SpecConstant::kGlobalOffsetZ);
     Ops.clear();
     Ops << z_id << spv::DecorationSpecId << spec_id;
     addSPIRVInst<kAnnotations>(spv::OpDecorate, Ops);
@@ -3055,8 +3042,7 @@ void SPIRVProducerPassImpl::GenerateGlobalVar(GlobalVariable &GV) {
     // Ops[0] : target
     // Ops[1] : decoration
     // Ops[2] : SpecId
-    auto spec_id =
-        AllocateSpecConstant(module.get(), SpecConstant::kSubgroupMaxSize);
+    auto spec_id = AllocateSpecConstant(module, SpecConstant::kSubgroupMaxSize);
     Ops.clear();
     Ops << InitializerID << spv::DecorationSpecId << spec_id;
 
@@ -3186,7 +3172,7 @@ void SPIRVProducerPassImpl::GenerateGlobalVar(GlobalVariable &GV) {
     } else {
       // This module scope constant is initialized from a storage buffer with
       // data provided by the host at binding 0 of the next descriptor set.
-      const uint32_t descriptor_set = TakeDescriptorIndex(module.get());
+      const uint32_t descriptor_set = TakeDescriptorIndex(module);
 
       // Reflection instruction for constant data.
       Ops << getSPIRVType(Type::getVoidTy(module->getContext()))
@@ -3207,7 +3193,7 @@ void SPIRVProducerPassImpl::GenerateGlobalVar(GlobalVariable &GV) {
       addSPIRVInst<kAnnotations>(spv::OpDecorate, Ops);
     }
   } else if (is_printf_buffer) {
-    const uint32_t descriptor_set = TakeDescriptorIndex(module.get());
+    const uint32_t descriptor_set = TakeDescriptorIndex(module);
     SPIRVOperandVec Ops;
     Ops << var_id << spv::DecorationDescriptorSet << descriptor_set;
     addSPIRVInst<kAnnotations>(spv::OpDecorate, Ops);
@@ -5004,69 +4990,12 @@ SPIRVID SPIRVProducerPassImpl::GenerateInstructionFromCall(CallInst *Call) {
     return addSPIRVInst(spv::OpCopyMemorySized, Ops);
   }
   case Intrinsic::canonicalize: {
-    // canonicalize(x) {
-    //   if (fabs(x) < flt_min)
-    //     return copysign(0.0, x);
-    //   else
-    //      return x;
-    // }
+    // According to LLVM langref, this is always implementable as x * 1.0
     auto val = Call->getArgOperand(0);
-    Type *InputTy = Call->getType();
-
-    auto getSameSizeIntegerTy = [](Type *FpTy) {
-      return Type::getIntNTy(FpTy->getContext(), FpTy->getScalarSizeInBits());
-    };
-    Type *IntegerTy;
-    if (auto VecTy = dyn_cast<FixedVectorType>(InputTy)) {
-      IntegerTy =
-          FixedVectorType::get(getSameSizeIntegerTy(VecTy->getElementType()),
-                               VecTy->getNumElements());
-    } else {
-      IntegerTy = getSameSizeIntegerTy(InputTy);
-    }
-
     SPIRVOperandVec Ops;
-    Ops << IntegerTy << val;
-    auto bitcast_val = addSPIRVInst(spv::OpBitcast, Ops);
-
-    APInt sign_mask_val = APInt::getSignMask(InputTy->getScalarSizeInBits());
-    Constant *SignMask =
-        ConstantInt::get(IntegerTy->getScalarType(), sign_mask_val);
-    if (auto VecTy = dyn_cast<FixedVectorType>(InputTy)) {
-      SignMask = ConstantVector::getSplat(VecTy->getElementCount(), SignMask);
-    }
-
-    Ops.clear();
-    Ops << IntegerTy << bitcast_val << SignMask;
-    auto copysign_zero_int = addSPIRVInst(spv::OpBitwiseAnd, Ops);
-
-    Ops.clear();
-    Ops << InputTy << copysign_zero_int;
-    auto copysign_zero = addSPIRVInst(spv::OpBitcast, Ops);
-
-    auto abs_val = GenerateFabs(val);
-
-    auto flt_min_ap = llvm::APFloat::getSmallestNormalized(
-        InputTy->getScalarType()->getFltSemantics());
-    Constant *flt_min_cnst =
-        ConstantFP::get(InputTy->getScalarType(), flt_min_ap);
-    if (auto VecTy = dyn_cast<FixedVectorType>(InputTy)) {
-      flt_min_cnst =
-          ConstantVector::getSplat(VecTy->getElementCount(), flt_min_cnst);
-    }
-
-    Type *BoolTy = Type::getInt1Ty(Context);
-    if (auto VecTy = dyn_cast<FixedVectorType>(InputTy)) {
-      BoolTy = FixedVectorType::get(BoolTy, VecTy->getNumElements());
-    }
-
-    Ops.clear();
-    Ops << BoolTy << abs_val << flt_min_cnst;
-    auto cmp = addSPIRVInst(spv::OpFOrdLessThan, Ops);
-
-    Ops.clear();
-    Ops << InputTy << cmp << copysign_zero << val;
-    return addSPIRVInst(spv::OpSelect, Ops);
+    Ops << Call->getType() << val
+        << getSPIRVConstant(ConstantFP::get(Call->getType(), 1.0));
+    return addSPIRVInst(spv::OpFMul, Ops);
   }
 
   default:
@@ -5666,7 +5595,6 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
       // Use pointer type with private address space for global constant.
       ResultType = PointerType::get(module->getContext(),
                                     AddressSpace::ModuleScopePrivate);
-      GlobalConstArgSet.insert(GEP);
     }
 
     const bool untyped =
@@ -5817,14 +5745,7 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
 
     // Find SPIRV instruction for parameter type.
     auto Ty = I.getType();
-    auto &GlobalConstArgSet = getGlobalConstArgSet();
     if (Ty->isPointerTy()) {
-      if (GlobalConstArgSet.count(I.getOperand(1)) ||
-          GlobalConstArgSet.count(I.getOperand(2))) {
-        Ty = PointerType::get(module->getContext(),
-                              AddressSpace::ModuleScopePrivate);
-        GlobalConstArgSet.insert(&I);
-      }
       // Selecting between pointers requires variable pointers.
       setVariablePointersCapabilities(Ty->getPointerAddressSpace());
       if (!hasVariablePointers() && !selectFromSameObject(&I)) {
@@ -5833,17 +5754,15 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
     }
 
     SPIRVID type_id;
-    Type *DataTy = Ty;
     if (Ty->isPointerTy()) {
-      DataTy = InferType(&I, module->getContext(), &InferredTypeCache);
-      type_id = getSPIRVPointerType(Ty, DataTy);
+      auto *inferred_ty =
+          InferType(&I, module->getContext(), &InferredTypeCache);
+      type_id = getSPIRVPointerType(Ty, inferred_ty);
     } else {
       type_id = getSPIRVType(Ty);
     }
 
-    Ops << type_id << getSPIRVValue(I.getOperand(0), DataTy)
-        << getSPIRVValue(I.getOperand(1), DataTy)
-        << getSPIRVValue(I.getOperand(2), DataTy);
+    Ops << type_id << I.getOperand(0) << I.getOperand(1) << I.getOperand(2);
 
     RID = addSPIRVInst(spv::OpSelect, Ops);
     break;
@@ -6208,8 +6127,7 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
     }
     break;
   }
-  case Instruction::CondBr:
-  case Instruction::UncondBr: {
+  case Instruction::Br: {
     // Branch instruction is deferred because it needs label's ID.
     BasicBlock *BrBB = I.getParent();
     if (ContinueBlocks.count(BrBB) || MergeBlocks.count(BrBB)) {
@@ -6257,10 +6175,10 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
 
     if (LD->getType()->isPointerTy()) {
       // Loading a pointer requires variable pointers.
-      setVariablePointersCapabilities(GetPointerAddressSpace(LD));
+      setVariablePointersCapabilities(LD->getType()->getPointerAddressSpace());
     }
 
-    SPIRVID PointerID = getSPIRVValue(LD->getPointerOperand(), LD->getType());
+    SPIRVID PointerID = getSPIRVValue(LD->getPointerOperand());
     // This is a hack to work around what looks like a driver bug.
     // When we're loading from the special variable holding the WorkgroupSize
     // builtin value, use an OpBitWiseAnd of the value's ID rather than
@@ -6289,11 +6207,12 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
     // TODO: Do we need to implement Optional Memory Access???
 
     auto ptr = LD->getPointerOperand();
+    auto ptr_ty = ptr->getType();
     SPIRVID result_type_id;
     if (LD->getType()->isPointerTy()) {
       result_type_id = getSPIRVType(LD->getType());
     } else {
-      auto layout = PointerRequiresLayout(GetPointerAddressSpace(ptr));
+      auto layout = PointerRequiresLayout(ptr_ty->getPointerAddressSpace());
       result_type_id = getSPIRVType(LD->getType(), layout);
     }
     SPIRVOperandVec Ops;
@@ -6321,14 +6240,15 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
     if (ST->getValueOperand()->getType()->isPointerTy()) {
       // Storing a pointer requires variable pointers.
       setVariablePointersCapabilities(
-          GetPointerAddressSpace(ST->getValueOperand()));
+          ST->getValueOperand()->getType()->getPointerAddressSpace());
     }
 
     SPIRVOperandVec Ops;
     auto ptr = ST->getPointerOperand();
+    auto ptr_ty = ptr->getType();
     auto value = ST->getValueOperand();
     auto value_ty = value->getType();
-    auto needs_layout = PointerRequiresLayout(GetPointerAddressSpace(ptr));
+    auto needs_layout = PointerRequiresLayout(ptr_ty->getPointerAddressSpace());
     if (needs_layout && (value_ty->isArrayTy() || value_ty->isStructTy())) {
       RID = ChangeLayout(getSPIRVValue(value), value_ty,
                          /* removeLayout = */ false);
@@ -6498,9 +6418,9 @@ void SPIRVProducerPassImpl::HandleDeferredInstruction() {
       Placeholder = DeferredInsts[i].second;
     };
 
-    if (isa<CondBrInst>(Inst) || isa<UncondBrInst>(Inst)) {
+    if (BranchInst *Br = dyn_cast<BranchInst>(Inst)) {
       // Check whether this branch needs to be preceeded by merge instruction.
-      BasicBlock *BrBB = dyn_cast<Instruction>(Inst)->getParent();
+      BasicBlock *BrBB = Br->getParent();
       if (ContinueBlocks.count(BrBB)) {
         //
         // Generate OpLoopMerge.
@@ -6533,7 +6453,7 @@ void SPIRVProducerPassImpl::HandleDeferredInstruction() {
         nextDeferred();
       }
 
-      if (auto *CondBr = dyn_cast_or_null<CondBrInst>(Inst)) {
+      if (Br->isConditional()) {
         //
         // Generate OpBranchConditional.
         //
@@ -6543,37 +6463,26 @@ void SPIRVProducerPassImpl::HandleDeferredInstruction() {
         // Ops[3] ... Ops[n] = Branch weights (Literal Number)
         SPIRVOperandVec Ops;
 
-        Ops << CondBr->getCondition() << CondBr->getSuccessor(0)
-            << CondBr->getSuccessor(1);
+        Ops << Br->getCondition() << Br->getSuccessor(0) << Br->getSuccessor(1);
 
         replaceSPIRVInst(Placeholder, spv::OpBranchConditional, Ops);
 
       } else {
-        auto *UncondBr = dyn_cast<UncondBrInst>(Inst);
         //
         // Generate OpBranch.
         //
         // Ops[0] = Target Label ID
         SPIRVOperandVec Ops;
 
-        Ops << UncondBr->getSuccessor(0);
+        Ops << Br->getSuccessor(0);
 
         replaceSPIRVInst(Placeholder, spv::OpBranch, Ops);
       }
     } else if (PHINode *PHI = dyn_cast<PHINode>(Inst)) {
-      auto PHITy = PHI->getType();
-      auto &GlobalConstArgSet = getGlobalConstArgSet();
-      if (PHITy->isPointerTy()) {
-        for (unsigned j = 0; j < PHI->getNumIncomingValues(); j++) {
-          if (GlobalConstArgSet.count(PHI->getIncomingValue(j))) {
-            PHITy = PointerType::get(module->getContext(),
-                                     AddressSpace::ModuleScopePrivate);
-            GlobalConstArgSet.insert(PHI);
-            break;
-          }
-        }
+      if (PHI->getType()->isPointerTy()) {
         // OpPhi on pointers requires variable pointers.
-        setVariablePointersCapabilities(PHITy->getPointerAddressSpace());
+        setVariablePointersCapabilities(
+            PHI->getType()->getPointerAddressSpace());
         if (!hasVariablePointers() && !selectFromSameObject(PHI)) {
           setVariablePointers();
         }
@@ -6586,17 +6495,16 @@ void SPIRVProducerPassImpl::HandleDeferredInstruction() {
       // Ops[1] ... Ops[n] = (Variable ID, Parent ID) pairs
       SPIRVOperandVec Ops;
 
-      Type *TyHint = PHI->getType();
-      if (PHITy->isPointerTy()) {
-        TyHint = InferType(PHI, module->getContext(), &InferredTypeCache);
-        Ops << getSPIRVPointerType(PHITy, TyHint);
+      if (PHI->getType()->isPointerTy()) {
+        auto *inferred_ty =
+            InferType(PHI, module->getContext(), &InferredTypeCache);
+        Ops << getSPIRVPointerType(PHI->getType(), inferred_ty);
       } else {
-        Ops << PHITy;
+        Ops << PHI->getType();
       }
 
       for (unsigned j = 0; j < PHI->getNumIncomingValues(); j++) {
-        Ops << getSPIRVValue(PHI->getIncomingValue(j), TyHint)
-            << PHI->getIncomingBlock(j);
+        Ops << PHI->getIncomingValue(j) << PHI->getIncomingBlock(j);
       }
 
       replaceSPIRVInst(Placeholder, spv::OpPhi, Ops);
@@ -6667,7 +6575,8 @@ void SPIRVProducerPassImpl::HandleDeferredInstruction() {
           // variable pointers.
           if (operand_type->isPointerTy() && !IsImageType(struct_ty) &&
               !IsSamplerType(struct_ty)) {
-            auto sc = GetStorageClass(GetPointerAddressSpace(operand));
+            auto sc =
+                GetStorageClass(operand->getType()->getPointerAddressSpace());
             if (sc == spv::StorageClassStorageBuffer) {
               // Passing SSBO by reference requires variable pointers storage
               // buffer.
@@ -7349,6 +7258,7 @@ void SPIRVProducerPassImpl::PopulateStructuredCFGMaps() {
 
     for (auto BB : order) {
       auto terminator = BB->getTerminator();
+      auto branch = dyn_cast<BranchInst>(terminator);
       if (LI.isLoopHeader(BB)) {
         auto L = LI.getLoopFor(BB);
         BasicBlock *ContinueBB = nullptr;
@@ -7393,7 +7303,7 @@ void SPIRVProducerPassImpl::PopulateStructuredCFGMaps() {
         ContinueBlocks[BB] = ContinueBB;
         LoopMergesAndContinues.insert(MergeBB);
         LoopMergesAndContinues.insert(ContinueBB);
-      } else if (auto *cond_branch = dyn_cast_or_null<CondBrInst>(terminator)) {
+      } else if (branch && branch->isConditional()) {
         auto L = LI.getLoopFor(BB);
         bool HasBackedge = false;
         while (L && !HasBackedge) {
@@ -7406,8 +7316,8 @@ void SPIRVProducerPassImpl::PopulateStructuredCFGMaps() {
         if (!HasBackedge) {
           // Only need a merge if the branch doesn't include a loop break or
           // continue.
-          auto true_bb = cond_branch->getSuccessor(0);
-          auto false_bb = cond_branch->getSuccessor(1);
+          auto true_bb = branch->getSuccessor(0);
+          auto false_bb = branch->getSuccessor(1);
           if (!LoopMergesAndContinues.count(true_bb) &&
               !LoopMergesAndContinues.count(false_bb)) {
             // StructurizeCFG pass already manipulated CFG. Just use false block
@@ -7526,7 +7436,7 @@ void SPIRVProducerPassImpl::GenerateSpecConstantReflection() {
   uint32_t global_offset_id[3] = {kMax, kMax, kMax};
   uint32_t work_dim_id = kMax;
   uint32_t subgroup_max_size_id = kMax;
-  for (auto pair : clspv::GetSpecConstants(module.get())) {
+  for (auto pair : clspv::GetSpecConstants(module)) {
     auto kind = pair.first;
     auto id = pair.second;
 

@@ -91,7 +91,6 @@ Function *getIntrinsicScalarVersion(Function &Intrinsic) {
     break;
 
   case Intrinsic::abs:
-  case Intrinsic::canonicalize:
   case Intrinsic::ceil:
   case Intrinsic::copysign:
   case Intrinsic::cos:
@@ -103,7 +102,6 @@ Function *getIntrinsicScalarVersion(Function &Intrinsic) {
   case Intrinsic::fma:
   case Intrinsic::fmuladd:
   case Intrinsic::fshl:
-  case Intrinsic::fshr:
   case Intrinsic::log:
   case Intrinsic::smax:
   case Intrinsic::umax:
@@ -716,7 +714,7 @@ Value *clspv::LongVectorLoweringPass::visitConstant(Constant &Cst) {
   auto *EquivalentTy = getEquivalentType(Cst.getType());
   assert(EquivalentTy && "Nothing to lower.");
 
-  if (Cst.isNullValue()) {
+  if (Cst.isZeroValue()) {
     return Constant::getNullValue(EquivalentTy);
   }
 
