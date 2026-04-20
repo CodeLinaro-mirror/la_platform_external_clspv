@@ -9,13 +9,13 @@ third_party {
   last_upgrade_date {
     year: 2026
     month: 4
-    day: 6
+    day: 20
   }
   homepage: "https://github.com/google/clspv"
   identifier {
     type: "Git"
     value: "https://github.com/google/clspv"
-    version: "ac628264a8ecfcdb54838056229b2ed3a808729e"
+    version: "c88559896ef8c843897b661c62e8a2074012d774"
     primary_source: true
   }
 }
