@@ -123,7 +123,7 @@ Function *getIntrinsicScalarVersion(Function &Intrinsic) {
   case Intrinsic::ssub_sat:
   case Intrinsic::usub_sat: {
     SmallVector<Type *, 16> ParamTys;
-    bool Success = Intrinsic::getIntrinsicSignature(&Intrinsic, ParamTys);
+    bool Success = Intrinsic::isSignatureValid(&Intrinsic, ParamTys);
     assert(Success);
     (void)Success;
 
@@ -270,6 +270,7 @@ Function *getBIFScalarVersion(Function &Builtin) {
   case clspv::Builtins::kSpirvOp:
   case clspv::Builtins::kStep:
   case clspv::Builtins::kSqrt:
+  case clspv::Builtins::kSubGroupNonUniformBroadcast:
   case clspv::Builtins::kTan:
   case clspv::Builtins::kTanh:
   case clspv::Builtins::kTrunc: {
@@ -748,6 +749,22 @@ Value *clspv::LongVectorLoweringPass::visitConstant(Constant &Cst) {
     SmallVector<Constant *, 16> Scalars;
     for (unsigned i = 0; i < Vector->getNumOperands(); ++i) {
       Scalars.push_back(dyn_cast<Constant>(visitOrSelf(Vector->getOperand(i))));
+    }
+
+    return ConstantArray::get(cast<ArrayType>(EquivalentTy), Scalars);
+  }
+
+  if (auto *CFP = dyn_cast<ConstantFP>(&Cst)) {
+    assert(isa<ArrayType>(EquivalentTy));
+    // This occurs for splats of float constants. They have vector type.
+    auto *vecTy = cast<VectorType>(Cst.getType());
+    auto num_elems = vecTy->getElementCount().getFixedValue();
+    Type *scalarTy = vecTy->getElementType();
+    const auto floatVal = CFP->getValueAPF();
+
+    SmallVector<Constant *, 16> Scalars;
+    for (decltype(num_elems) i = 0; i < num_elems; ++i) {
+      Scalars.push_back(ConstantFP::get(scalarTy, floatVal));
     }
 
     return ConstantArray::get(cast<ArrayType>(EquivalentTy), Scalars);
