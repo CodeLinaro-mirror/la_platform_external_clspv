@@ -365,7 +365,7 @@ void ComputeStore(IRBuilder<> &Builder, StoreInst *ST, Value *OrgGEPIdx,
   SmallVector<Value *, 8> STValues;
   Value *STVal = ST->getValueOperand();
   auto cst = dyn_cast<Constant>(STVal);
-  if (cst && cst->isZeroValue()) {
+  if (cst && cst->isNullValue()) {
     for (uint32_t i = 0;
          i < (DstTyBitWidth + SrcTyBitWidth - 1) / SrcTyBitWidth; i++) {
       STValues.push_back(Constant::getNullValue(SrcTy));
@@ -385,6 +385,11 @@ void ComputeStore(IRBuilder<> &Builder, StoreInst *ST, Value *OrgGEPIdx,
   // which will be handled correctly by this pass.
   IsVec3 &= !(SrcTy->isVectorTy() && GetNumEle(SrcTy) == 3 &&
               SrcEleTyBitWidth == DstEleTyBitWidth);
+
+  // If cst is null value, STValues already contains SrcTy elements, which do
+  // not need to be extracted.
+  IsVec3 &= !(cst && cst->isNullValue());
+
   if (IsVec3) {
     ExtractFromVector(Builder, STValues);
     DstTy = DstEleTy;
@@ -484,7 +489,7 @@ bool DowngradeSourceToTy(const DataLayout &DL, Value *Src, Type *Ty) {
   bool changed = false;
   while (auto gep = dyn_cast<GetElementPtrInst>(Src)) {
     IRBuilder<> B(gep);
-    uint64_t CstVal;
+    int64_t CstVal;
     Value *DynVal;
     size_t SmallerBitWidths;
     ExtractOffsetFromGEP(DL, B, gep, CstVal, DynVal, SmallerBitWidths);
@@ -521,14 +526,12 @@ bool DowngradeSourceToTy(const DataLayout &DL, Value *Src, Type *Ty) {
 
     auto initializer = GV->getInitializer();
     if (initializer && !initializer->isOneValue() &&
-        !initializer->isNullValue() && !initializer->isZeroValue() &&
-        !isa<UndefValue>(initializer)) {
+        !initializer->isNullValue() && !isa<UndefValue>(initializer)) {
       // unsupported do nothing...
       return changed;
     } else if (initializer && initializer->isOneValue()) {
       initializer = Constant::getAllOnesValue(Ty);
-    } else if (initializer &&
-               (initializer->isNullValue() || initializer->isZeroValue())) {
+    } else if (initializer && initializer->isNullValue()) {
       initializer = Constant::getNullValue(Ty);
     } else if (initializer && isa<UndefValue>(initializer)) {
       initializer = UndefValue::get(Ty);
@@ -561,7 +564,7 @@ bool DowngradeSourceToTy(const DataLayout &DL, Value *Src, Type *Ty) {
           UserWorkList.push_back(U);
         }
         IRBuilder<> B(gep);
-        uint64_t CstVal;
+        int64_t CstVal;
         Value *DynVal;
         size_t SmallerBitWidths;
         Type *RetTy = Ty;
@@ -728,7 +731,7 @@ clspv::ReplacePointerBitcastPass::run(Module &M, ModuleAnalysisManager &) {
     if (auto GEP = dyn_cast<GetElementPtrInst>(Inst)) {
       IRBuilder<> Builder(GEP);
 
-      uint64_t CstVal;
+      int64_t CstVal;
       Value *DynVal;
       size_t SmallerBitWidths;
       ExtractOffsetFromGEP(DL, Builder, GEP, CstVal, DynVal, SmallerBitWidths);

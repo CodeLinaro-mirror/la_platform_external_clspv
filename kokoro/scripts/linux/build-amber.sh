@@ -23,7 +23,7 @@ set -x
 
 # Common tools.
 using cmake-3.31.2
-using gcc-13
+using gcc-15
 using ninja-1.10.0
 using python-3.12
 
@@ -32,7 +32,7 @@ SRC=$PWD/github/clspv
 AMBER_SRC=$PWD/github/amber
 
 cd $SRC
-python3 utils/fetch_sources.py
+python3 utils/fetch_sources.py --ci
 
 cd $BUILD_ROOT/github
 git clone https://github.com/google/amber.git amber
@@ -42,7 +42,7 @@ python3 tools/git-sync-deps --with-swiftshader
 mkdir build && cd $BUILD_ROOT/github/amber/build
 
 if [ "$BUILD_TOOLCHAIN" == "clang" ]; then
-  using clang-13.0.1
+  using clang-18
 fi
 
 # Invoke the build.

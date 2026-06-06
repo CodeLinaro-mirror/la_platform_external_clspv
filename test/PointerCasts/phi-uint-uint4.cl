@@ -16,7 +16,7 @@
 
 void kernel foo(__global uint* buf, uint cst) {
     size_t gid = get_global_id(0);
-    __global uint4* buf4 = buf + gid * 4 * cst;
+    __global uint4* buf4 = (__global uint4*)(buf + gid * 4 * cst);
     uint acc = 0;
     do {
         acc += buf4[0].x;

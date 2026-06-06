@@ -18,6 +18,7 @@
 #include "clang/Frontend/FrontendPluginRegistry.h"
 #include "clang/Frontend/TextDiagnosticPrinter.h"
 #include "clang/Lex/PreprocessorOptions.h"
+#include "llvm/ADT/FloatingPointMode.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/LLVMContext.h"
@@ -33,7 +34,9 @@
 #include "llvm/Support/Allocator.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorOr.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/StringSaver.h"
 #include "llvm/Support/ToolOutputFile.h"
 #include "llvm/Support/raw_ostream.h"
@@ -199,8 +202,7 @@ struct OpenCLBuiltinMemoryBuffer final : public llvm::MemoryBuffer {
 clang::TargetInfo *PrepareTargetInfo(CompilerInstance &instance) {
   // Create target info
   auto TargetInfo = clang::TargetInfo::CreateTargetInfo(
-      instance.getDiagnostics(),
-      std::make_shared<clang::TargetOptions>(instance.getTargetOpts()));
+      instance.getDiagnostics(), instance.getTargetOpts());
 
   // The SPIR target enables all possible options, disable the ones we don't
   // want
@@ -258,6 +260,7 @@ clang::TargetInfo *PrepareTargetInfo(CompilerInstance &instance) {
 int SetCompilerInstanceOptions(
     CompilerInstance &instance, const llvm::StringRef &overiddenInputFilename,
     clang::FrontendInputFile &kernelFile, const std::string &program,
+    const std::vector<std::pair<std::string, std::string>> &headers,
     std::unique_ptr<llvm::MemoryBuffer> &file_memory_buffer,
     llvm::raw_string_ostream *diagnosticsStream) {
   if (program.empty()) {
@@ -302,7 +305,6 @@ int SetCompilerInstanceOptions(
   instance.getLangOpts().RTTI = false;
   instance.getLangOpts().RTTIData = false;
   instance.getLangOpts().MathErrno = false;
-  instance.getLangOpts().Optimize = false;
   instance.getLangOpts().NoBuiltin = true;
   instance.getLangOpts().ModulesSearchAll = false;
   instance.getLangOpts().SinglePrecisionConstants = true;
@@ -311,6 +313,8 @@ int SetCompilerInstanceOptions(
     instance.getLangOpts().NativeHalfType = true;
     instance.getLangOpts().NativeHalfArgsAndReturns = true;
   }
+  instance.getCodeGenOpts().FPDenormalMode = llvm::DenormalMode::getDynamic();
+  instance.getCodeGenOpts().FP32DenormalMode = llvm::DenormalMode::getDynamic();
   instance.getCodeGenOpts().StackRealignment = true;
   instance.getCodeGenOpts().SimplifyLibCalls = false;
   instance.getCodeGenOpts().EmitOpenCLArgMetadata = false;
@@ -357,6 +361,11 @@ int SetCompilerInstanceOptions(
     // https://github.com/llvm/llvm-project/blob/main/clang/include/clang/Basic/OpenCLExtensions.def
     instance.getPreprocessorOpts().addMacroDef(
         "cl_khr_subgroup_extended_types");
+    instance.getPreprocessorOpts().addMacroDef("cl_khr_subgroup_shuffle");
+    instance.getPreprocessorOpts().addMacroDef("cl_khr_subgroup_rotate");
+    instance.getPreprocessorOpts().addMacroDef("cl_khr_subgroup_ballot");
+    instance.getPreprocessorOpts().addMacroDef(
+        "cl_khr_subgroup_non_uniform_vote");
   }
 
   if (clspv::Option::ArmIntegerDotProduct()) {
@@ -374,6 +383,24 @@ int SetCompilerInstanceOptions(
   for (auto define : Defines) {
     instance.getPreprocessorOpts().addMacroDef(define);
   }
+
+  // Add headers to virtual filesystem
+  llvm::IntrusiveRefCntPtr<llvm::vfs::OverlayFileSystem> VFS(
+      new llvm::vfs::OverlayFileSystem(llvm::vfs::getRealFileSystem()));
+  llvm::IntrusiveRefCntPtr<llvm::vfs::InMemoryFileSystem> MemFS(
+      new llvm::vfs::InMemoryFileSystem(true));
+  llvm::SmallString<128> VirtualRoot;
+  llvm::sys::fs::current_path(VirtualRoot);
+  llvm::sys::path::append(VirtualRoot, "virtual_clspv_includes");
+  for (const auto &header : headers) {
+    llvm::SmallString<128> Path = VirtualRoot;
+    llvm::sys::path::append(Path, header.first);
+    MemFS->addFile(
+        Path.str(), 0,
+        llvm::MemoryBuffer::getMemBuffer(header.second, header.first));
+  }
+  VFS->pushOverlay(MemFS);
+  Includes.push_back(VirtualRoot.str().str());
 
   // Header search options
   for (auto include : Includes) {
@@ -405,11 +432,11 @@ int SetCompilerInstanceOptions(
   instance.getLangOpts().GNUInline = true;
 
   // Set up diagnostics
-  instance.createDiagnostics(
-      *llvm::vfs::getRealFileSystem(),
+  instance.setDiagnostics(CompilerInstance::createDiagnostics(
+      *llvm::vfs::getRealFileSystem(), instance.getDiagnosticOpts(),
       new clang::TextDiagnosticPrinter(*diagnosticsStream,
-                                       &instance.getDiagnosticOpts()),
-      true);
+                                       instance.getDiagnosticOpts()),
+      true));
   instance.getDiagnostics().setWarningsAsErrors(WarningsAsErrors);
   instance.getDiagnostics().setEnableAllWarnings(true);
 
@@ -460,8 +487,9 @@ int SetCompilerInstanceOptions(
 
   instance.setTarget(PrepareTargetInfo(instance));
 
+  instance.setVirtualFileSystem(VFS);
   instance.createFileManager();
-  instance.createSourceManager(instance.getFileManager());
+  instance.createSourceManager();
 
 #ifdef _MSC_VER
   std::string includePrefix("include\\");
@@ -511,8 +539,6 @@ int RunPassPipeline(llvm::Module &M, llvm::raw_svector_ostream *binaryStream) {
   case '1':
   case '2':
   case '3':
-  case 's':
-  case 'z':
     break;
   default:
     llvm::errs() << "Unknown optimization level -O" << OptimizationLevel
@@ -533,12 +559,6 @@ int RunPassPipeline(llvm::Module &M, llvm::raw_svector_ostream *binaryStream) {
     break;
   case '3':
     level = llvm::OptimizationLevel::O3;
-    break;
-  case 's':
-    level = llvm::OptimizationLevel::Os;
-    break;
-  case 'z':
-    level = llvm::OptimizationLevel::Oz;
     break;
   default:
     break;
@@ -622,6 +642,10 @@ int RunPassPipeline(llvm::Module &M, llvm::raw_svector_ostream *binaryStream) {
       pm.addPass(clspv::LongVectorLoweringPass());
     }
 
+    // Early attempt to normalize global variables before optimizations make
+    // reconstructing type information more difficult.
+    pm.addPass(clspv::NormalizeGlobalVariablesPass());
+
     // Try to deal with pointer bitcasts early. This can prevent problems like
     // issue #409 where LLVM is looser about access chain addressing than
     // SPIR-V. This needs to happen before instcombine and after replacing
@@ -637,8 +661,10 @@ int RunPassPipeline(llvm::Module &M, llvm::raw_svector_ostream *binaryStream) {
     // See https://github.com/google/clspv/issues/71
     pm.addPass(clspv::HideConstantLoadsPass());
 
+    pm.addPass(clspv::StructurizeGEPPass());
     pm.addPass(
         llvm::createModuleToFunctionPassAdaptor(llvm::InstCombinePass()));
+    pm.addPass(clspv::DestructurizeGEPPass());
 
     pm.addPass(clspv::InlineFuncWithImageMetadataGetterPass());
     pm.addPass(clspv::InlineFuncWithPointerBitCastArgPass());
@@ -663,17 +689,21 @@ int RunPassPipeline(llvm::Module &M, llvm::raw_svector_ostream *binaryStream) {
 
     // InstructionCombining pass folds bitcast and gep instructions which are
     // not supported by Vulkan SPIR-V.
+    pm.addPass(clspv::StructurizeGEPPass());
     pm.addPass(
         llvm::createModuleToFunctionPassAdaptor(llvm::InstCombinePass()));
+    pm.addPass(clspv::DestructurizeGEPPass());
 
     pm.addPass(llvm::createModuleToFunctionPassAdaptor(
         llvm::InferAddressSpacesPass(clspv::AddressSpace::Generic)));
+    pm.addPass(clspv::StructurizeGEPPass());
   });
 
   // Run the following passes after the default LLVM pass pipeline.
   pb.registerOptimizerLastEPCallback([binaryStream](llvm::ModulePassManager &pm,
                                                     llvm::OptimizationLevel,
                                                     llvm::ThinOrFullLTOPhase) {
+    pm.addPass(clspv::DestructurizeGEPPass());
     // No point attempting to handle freeze currently so strip them from the
     // IR.
     pm.addPass(clspv::StripFreezePass());
@@ -949,6 +979,23 @@ int ParseOptions(const int argc, const char *const argv[]) {
     return -1;
   }
 
+  if (clspv::Option::SupportsFmaKHR(16) && !clspv::Option::FP16()) {
+    llvm::errs()
+        << "error: Cannot set SpvKhrFma for fp16 if fp16 is not supported\n";
+    return -1;
+  }
+  if (clspv::Option::SupportsFmaKHR(64) && !clspv::Option::FP64()) {
+    llvm::errs()
+        << "error: Cannot set SpvKhrFma for fp64 if fp64 is not supported\n";
+    return -1;
+  }
+
+  if (clspv::Option::SupportsFmaKHR(32) &&
+      (clspv::Option::SupportsFmaKHR(16) || !clspv::Option::FP16()) &&
+      (clspv::Option::SupportsFmaKHR(64) || !clspv::Option::FP64())) {
+    clspv::Option::AddUseNativeBuiltins(clspv::Builtins::BuiltinType::kFma);
+  }
+
   return 0;
 }
 
@@ -1097,7 +1144,7 @@ bool LinkBuiltinLibrary(llvm::Module *module) {
     L.linkInModule(std::move(add_library), 0);
   }
 
-  L.linkInModule(std::move(library), 0);
+  L.linkInModule(std::move(library), Linker::LinkOnlyNeeded);
 
   return true;
 }
@@ -1105,8 +1152,9 @@ bool LinkBuiltinLibrary(llvm::Module *module) {
 std::unique_ptr<llvm::Module>
 ProgramToModule(llvm::LLVMContext &context,
                 const llvm::StringRef &inputFilename,
-                const std::string &program, std::string *output_log, int *err) {
-
+                const std::string &program,
+                const std::vector<std::pair<std::string, std::string>> &headers,
+                std::string *output_log, int *err) {
   clang::CompilerInstance instance;
   clang::FrontendInputFile kernelFile(inputFilename,
                                       clang::InputKind(InputLanguage));
@@ -1114,8 +1162,8 @@ ProgramToModule(llvm::LLVMContext &context,
   llvm::raw_string_ostream diagnosticsStream(log);
   std::unique_ptr<llvm::MemoryBuffer> file_memory_buffer;
   if (auto error = SetCompilerInstanceOptions(
-          instance, inputFilename, kernelFile, program, file_memory_buffer,
-          &diagnosticsStream)) {
+          instance, inputFilename, kernelFile, program, headers,
+          file_memory_buffer, &diagnosticsStream)) {
     *err = error;
     return nullptr;
   }
@@ -1135,7 +1183,6 @@ ProgramToModule(llvm::LLVMContext &context,
 
   clang::DiagnosticConsumer *const consumer =
       instance.getDiagnostics().getClient();
-  consumer->finish();
 
   auto num_warnings = consumer->getNumWarnings();
   auto num_errors = consumer->getNumErrors();
@@ -1190,20 +1237,20 @@ int CompileModule(const llvm::StringRef &input_filename,
   return WriteOutput(binaryStream.str().str(), output_buffer);
 }
 
-int CompilePrograms(const std::vector<std::string> &programs,
-                    std::vector<uint32_t> *output_buffer,
-                    std::string *output_log) {
+int CompilePrograms(
+    const std::vector<std::string> &programs,
+    const std::vector<std::pair<std::string, std::string>> &headers,
+    std::vector<uint32_t> *output_buffer, std::string *output_log) {
   std::vector<std::unique_ptr<llvm::Module>> modules;
   modules.reserve(programs.size());
 
   llvm::LLVMContext context;
   for (auto program : programs) {
     int error;
-    modules.push_back(
-        ProgramToModule(context, "source", program, output_log, &error));
+    modules.push_back(ProgramToModule(context, "source", program, headers,
+                                      output_log, &error));
     if (error != 0)
       return error;
-
   }
   assert(modules.size() > 0 && modules.back() != nullptr);
 
@@ -1223,13 +1270,24 @@ int CompileProgram(const llvm::StringRef &input_filename,
                    std::string *output_log) {
   int error;
   llvm::LLVMContext context;
-  std::unique_ptr<llvm::Module> module =
-      ProgramToModule(context, input_filename, program, output_log, &error);
+  const std::vector<std::pair<std::string, std::string>> headers;
+  std::unique_ptr<llvm::Module> module = ProgramToModule(
+      context, input_filename, program, headers, output_log, &error);
   if (module == nullptr) {
     return error;
   }
 
   return CompileModule(input_filename, module, output_buffer, output_log);
+}
+
+void TokenizeCommandLine(const std::string &Source, llvm::StringSaver &Saver,
+                         llvm::SmallVector<const char *, 20> &NewArgv) {
+  NewArgv.push_back(Saver.save("clspv").data());
+#ifdef _WIN32
+  llvm::cl::TokenizeWindowsCommandLine(Source, Saver, NewArgv);
+#else
+  llvm::cl::TokenizeGNUCommandLine(Source, Saver, NewArgv);
+#endif
 }
 
 } // namespace
@@ -1305,25 +1363,35 @@ int Compile(const int argc, const char *const argv[]) {
                             std::istreambuf_iterator<char>());
     }
 
-    return CompilePrograms(programs, nullptr, nullptr);
+    const std::vector<std::pair<std::string, std::string>> headers;
+    return CompilePrograms(programs, headers, nullptr, nullptr);
   }
+}
+
+int CompileFromSourcesStringWithHeaders(
+    const std::vector<std::string> &programs,
+    const std::vector<std::pair<std::string, std::string>> &headers,
+    const std::string &options, std::vector<uint32_t> *output_buffer,
+    std::string *output_log) {
+  llvm::SmallVector<const char *, 20> argv;
+  llvm::BumpPtrAllocator A;
+  llvm::StringSaver Saver(A);
+  TokenizeCommandLine(options, Saver, argv);
+  int argc = static_cast<int>(argv.size());
+
+  if (auto error = ParseOptions(argc, &argv[0]))
+    return error;
+
+  return CompilePrograms(programs, headers, output_buffer, output_log);
 }
 
 int CompileFromSourcesString(const std::vector<std::string> &programs,
                              const std::string &options,
                              std::vector<uint32_t> *output_buffer,
                              std::string *output_log) {
-  llvm::SmallVector<const char *, 20> argv;
-  llvm::BumpPtrAllocator A;
-  llvm::StringSaver Saver(A);
-  argv.push_back(Saver.save("clspv").data());
-  llvm::cl::TokenizeGNUCommandLine(options, Saver, argv);
-  int argc = static_cast<int>(argv.size());
-
-  if (auto error = ParseOptions(argc, &argv[0]))
-    return error;
-
-  return CompilePrograms(programs, output_buffer, output_log);
+  const std::vector<std::pair<std::string, std::string>> headers;
+  return CompileFromSourcesStringWithHeaders(programs, headers, options,
+                                             output_buffer, output_log);
 }
 
 int CompileFromSourceString(const std::string &program,
@@ -1335,8 +1403,7 @@ int CompileFromSourceString(const std::string &program,
   llvm::SmallVector<const char *, 20> argv;
   llvm::BumpPtrAllocator A;
   llvm::StringSaver Saver(A);
-  argv.push_back(Saver.save("clspv").data());
-  llvm::cl::TokenizeGNUCommandLine(options, Saver, argv);
+  TokenizeCommandLine(options, Saver, argv);
   int argc = static_cast<int>(argv.size());
 
   if (auto error = ParseOptions(argc, &argv[0]))
@@ -1375,14 +1442,18 @@ ClspvError clspvCompileFromSourcesString(
   err =
       clspv::CompileFromSourcesString(vPrograms, sOptions, &binary, &buildLog);
 
-  if (!buildLog.empty()) {
-    // Alloc and copy backing mem for build log
-    *output_log = static_cast<char *>(std::malloc(buildLog.size() + 1));
-    if (*output_log == NULL) {
-      return CLSPV_OUT_OF_HOST_MEM;
+  if (output_log != NULL) {
+    if (!buildLog.empty()) {
+      // Alloc and copy backing mem for build log
+      *output_log = static_cast<char *>(std::malloc(buildLog.size() + 1));
+      if (*output_log == NULL) {
+        return CLSPV_OUT_OF_HOST_MEM;
+      }
+      std::memcpy(static_cast<void *>(*output_log), buildLog.c_str(),
+                  buildLog.size() + 1);
+    } else {
+      *(output_log) = static_cast<char *>(NULL);
     }
-    std::memcpy(static_cast<void *>(*output_log), buildLog.c_str(),
-                buildLog.size() + 1);
   }
 
   if (err != 0) {
@@ -1391,6 +1462,12 @@ ClspvError clspvCompileFromSourcesString(
 
   // Alloc and copy backing mem for spv output
   size_t spv_bytes = binary.size() * sizeof(uint32_t);
+  if (spv_bytes == 0) {
+    /** Early return: when allocation is not needed. */
+    *output_binary = static_cast<char *>(NULL);
+    return CLSPV_SUCCESS;
+  }
+
   *output_binary = static_cast<char *>(std::malloc(spv_bytes));
   if (*output_binary == NULL) {
     return CLSPV_OUT_OF_HOST_MEM;

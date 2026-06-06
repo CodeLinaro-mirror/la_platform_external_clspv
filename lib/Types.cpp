@@ -305,6 +305,10 @@ Type *SmallerTypeNotAliasing(const DataLayout &DL, Type *TyA, Type *TyB) {
 Type *InferUsersType(Value *v, LLVMContext &context,
                      DenseMap<Value *, Type *> *cache) {
   std::vector<std::pair<User *, unsigned>> worklist;
+  if (v->use_empty()) {
+    return nullptr;
+  }
+
   for (auto &use : v->uses()) {
     worklist.push_back(std::make_pair(use.getUser(), use.getOperandNo()));
   }
@@ -362,7 +366,7 @@ Type *InferUsersType(Value *v, LLVMContext &context,
 } // namespace
 
 Type *clspv::InferType(Value *v, LLVMContext &context,
-                       DenseMap<Value *, Type *> *cache) {
+                       DenseMap<Value *, Type *> *cache, Type *TyHint) {
   // Non-pointer types are reflexive.
   if (!isa<PointerType>(v->getType()))
     return v->getType();
@@ -532,6 +536,10 @@ Type *clspv::InferType(Value *v, LLVMContext &context,
         }
       }
     }
+  }
+
+  if (TyHint) {
+    return CacheType(TyHint);
   }
   return nullptr;
 }

@@ -278,7 +278,6 @@ bool clspv::UBOTypeTransformPass::RemapFunctions(
     auto inserted = M.getOrInsertFunction(func->getName(), replacement_type,
                                           func->getAttributes());
     Function *replacement = cast<Function>(inserted.getCallee());
-    replacement->setIsNewDbgInfoFormat(true);
     function_replacements_[func] = replacement;
     replacement->setCallingConv(func->getCallingConv());
     replacement->copyMetadata(func, 0);
@@ -399,7 +398,7 @@ Constant *clspv::UBOTypeTransformPass::RebuildConstant(Constant *constant,
   if (iter != remapped_globals_.end())
     return iter->second;
 
-  if (constant->isZeroValue()) {
+  if (constant->isNullValue()) {
     Constant *null_constant = Constant::getNullValue(remapped_ty);
     remapped_globals_[constant] = null_constant;
     return null_constant;

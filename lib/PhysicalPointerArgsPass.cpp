@@ -49,6 +49,14 @@ PreservedAnalyses clspv::PhysicalPointerArgsPass::run(Module &M,
       if (auto *PtrTy = dyn_cast<PointerType>(Arg.getType())) {
         auto *ArgTy = clspv::InferType(&Arg, M.getContext(), &TypeCache);
 
+        // If we cannot infer the type, that Arg should not be used. Then just
+        // use the most common type for it. Removing the arg would be annoying
+        // when go through the arg indexes of the `NewFunc` later in the current
+        // function.
+        if (ArgTy == nullptr) {
+          ArgTy = Type::getInt32Ty(M.getContext());
+        }
+
         bool IsBuiltinStructTy = false;
         if (auto *ArgStructTy = dyn_cast<StructType>(ArgTy)) {
           IsBuiltinStructTy = clspv::IsImageType(ArgStructTy) ||
@@ -73,7 +81,6 @@ PreservedAnalyses clspv::PhysicalPointerArgsPass::run(Module &M,
         FunctionType::get(F.getReturnType(), NewParamTypes, false);
 
     auto NewFunc = Function::Create(NewFuncTy, F.getLinkage());
-    NewFunc->setIsNewDbgInfoFormat(true);
     // The new function adopts the real name so that linkage to the outside
     // world remains the same.
     NewFunc->setName(F.getName());

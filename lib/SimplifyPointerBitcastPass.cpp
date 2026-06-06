@@ -145,7 +145,7 @@ bool clspv::SimplifyPointerBitcastPass::runOnBitcastFromBitcast(
       auto CE = dyn_cast<ConstantExpr>(Bitcast->getOperand(0));
       assert(CE && CE->getOpcode() == Instruction::BitCast);
       OtherBitcast = CE->getAsInstruction();
-      OtherBitcast->insertBefore(Bitcast);
+      OtherBitcast->insertBefore(Bitcast->getIterator());
     }
     LLVM_DEBUG(dbgs() << "\n##runOnBitcastFromBitcast:\nremove:";
                Bitcast->dump());
@@ -184,6 +184,11 @@ bool clspv::SimplifyPointerBitcastPass::runOnGEPFromGEP(Module &M) const {
       for (Instruction &I : BB) {
         // If we have a GEP instruction...
         if (auto GEP = dyn_cast<GetElementPtrInst>(&I)) {
+          if (Option::UntypedPointerAddressSpace(
+                  GEP->getType()->getPointerAddressSpace())) {
+            continue;
+          }
+
           // ... whose operand is also a GEP instruction...
           if (auto OtherGEP =
                   dyn_cast<GetElementPtrInst>(GEP->getPointerOperand())) {
@@ -210,7 +215,9 @@ bool clspv::SimplifyPointerBitcastPass::runOnGEPFromGEP(Module &M) const {
                         LastTypeStructTy->getStructNumElements() &&
                     IsArrayLike(LastTypeStructTy)) ||
                    (ConstantValue(GEP->getOperand(1)) != 0 &&
-                    !IsArrayLike(LastTypeStructTy)))) {
+                    !IsArrayLike(LastTypeStructTy))) &&
+                  !(GEP->hasAllConstantIndices() &&
+                    OtherGEP->hasAllConstantIndices())) {
                 LLVM_DEBUG(dbgs() << "\n##runOnGEPFromGEP:\nskip (out-of-bound "
                                      "struct access): ";
                            OtherGEP->dump(); GEP->dump());
@@ -258,66 +265,164 @@ bool clspv::SimplifyPointerBitcastPass::runOnGEPFromGEP(Module &M) const {
       VecOrArraySize =
           BitcastUtils::GetNumEle(OtherGEP->getSourceElementType());
     }
+    bool OtherGEPPrevIsCstToStruct = false;
+    ConstantInt *OtherGEPLastIdx = nullptr;
+    Type *OtherGEPPrevTy = nullptr;
+    SmallVector<Value *, 4> OtherGEPIdxs;
+    if (OtherGEP->getNumIndices() > 1) {
+      OtherGEPIdxs.append(SmallVector<Value *, 4>(OtherGEP->indices()));
+      OtherGEPLastIdx =
+          dyn_cast<ConstantInt>(OtherGEPIdxs[OtherGEP->getNumIndices() - 1]);
+      OtherGEPIdxs.pop_back();
+      OtherGEPPrevTy = GetElementPtrInst::getIndexedType(
+          OtherGEP->getSourceElementType(), OtherGEPIdxs);
+      OtherGEPPrevIsCstToStruct =
+          GEP->hasAllConstantIndices() && OtherGEPPrevTy &&
+          OtherGEPPrevTy->isStructTy() && OtherGEPLastIdx &&
+          !GEP->getSourceElementType()->isAggregateType();
+    }
 
     SmallVector<Value *, 8> Idxs;
-    if (CstSrcLastIdxOp && CstGEPIdxOp &&
-        (CstSrcLastIdxOp->getZExtValue() + CstGEPIdxOp->getZExtValue() <
-         VecOrArraySize)) {
-      Idxs.append(OtherGEP->op_begin() + 1, OtherGEP->op_end() - 1);
-      if (CstGEPIdxOp->isZero()) {
-        Idxs.push_back(SrcLastIdxOp);
-      } else if (CstSrcLastIdxOp->isZero()) {
-        Idxs.push_back(GEPIdxOp);
-      } else {
-        Idxs.push_back(ConstantInt::get(
-            IntegerType::get(M.getContext(),
-                             clspv::PointersAre64Bit(M) &&
-                                     !OtherGEP->getType()->isStructTy()
-                                 ? 64
-                                 : 32),
-            CstGEPIdxOp->getZExtValue() + CstSrcLastIdxOp->getZExtValue()));
-      }
-    } else if (CstGEPIdxOp && CstGEPIdxOp->isZero()) {
-      Idxs.append(OtherGEP->op_begin() + 1, OtherGEP->op_end());
-    } else if (VecOrArraySize == 0) {
-      Idxs.append(OtherGEP->op_begin() + 1, OtherGEP->op_end() - 1);
-      if (CstSrcLastIdxOp && CstGEPIdxOp) {
-        Idxs.push_back(ConstantInt::get(
-            IntegerType::get(M.getContext(),
-                             clspv::PointersAre64Bit(M) &&
-                                     !OtherGEP->getType()->isStructTy()
-                                 ? 64
-                                 : 32),
-            CstGEPIdxOp->getZExtValue() + CstSrcLastIdxOp->getZExtValue()));
-      } else if (CstSrcLastIdxOp && CstSrcLastIdxOp->isZero()) {
-        Idxs.push_back(*(GEP->op_begin() + 1));
-      } else if (CstGEPIdxOp && CstGEPIdxOp->isZero()) {
-        Idxs.push_back(*(OtherGEP->op_end() - 1));
-      } else {
-        Idxs.push_back(CreateAdd(Builder, *(GEP->op_begin() + 1),
-                                 *(OtherGEP->op_end() - 1)));
-      }
-    } else {
-      uint64_t cstVal;
+    if (OtherGEPPrevIsCstToStruct) {
+      int64_t cstVal;
+      Value *dynVal;
+      size_t smallerBitWidths;
+      ExtractOffsetFromGEP(M.getDataLayout(), Builder, GEP, cstVal, dynVal,
+                           smallerBitWidths);
+      assert(dynVal == nullptr);
+      cstVal *= smallerBitWidths;
+      int64_t cstVal2 = 0;
+      size_t smallerBitWidths2 =
+          SizeInBits(M.getDataLayout(), OtherGEP->getResultElementType());
+      ExtractOffsetFromStruct(M.getDataLayout(), OtherGEPLastIdx,
+                              dyn_cast<StructType>(OtherGEPPrevTy), cstVal2,
+                              smallerBitWidths2);
+      cstVal += smallerBitWidths2 * cstVal2;
+      smallerBitWidths = std::min(smallerBitWidths, smallerBitWidths2);
+      cstVal /= smallerBitWidths;
+      auto newGEPIdxs = GetIdxsForTyFromOffset(
+          M.getDataLayout(), Builder, OtherGEPPrevTy,
+          GEP->getResultElementType(), cstVal, dynVal, smallerBitWidths,
+          OtherGEP->getPointerOperand());
+
+      Idxs.append(OtherGEPIdxs);
+      Idxs.append(
+          SmallVector<Value *, 4>(newGEPIdxs.begin() + 1, newGEPIdxs.end()));
+    } else if (GEP->hasAllConstantIndices() &&
+               OtherGEP->hasAllConstantIndices() &&
+               (GEP->getPointerAddressSpace() == clspv::AddressSpace::Private ||
+                GEP->getPointerAddressSpace() == clspv::AddressSpace::Local)) {
+      int64_t cstVal;
       Value *dynVal;
       size_t smallerBitWidths;
       ExtractOffsetFromGEP(M.getDataLayout(), Builder, OtherGEP, cstVal, dynVal,
                            smallerBitWidths);
-      if (CstGEPIdxOp) {
-        cstVal += CstGEPIdxOp->getZExtValue();
-      } else if (dynVal) {
-        dynVal = CreateAdd(Builder, dynVal, GEPIdxOp);
-      } else {
-        dynVal = GEPIdxOp;
-      }
+      assert(dynVal == nullptr);
+      int64_t cstVal2;
+      size_t smallerBitWidths2;
+      ExtractOffsetFromGEP(M.getDataLayout(), Builder, GEP, cstVal2, dynVal,
+                           smallerBitWidths2);
+      assert(dynVal == nullptr);
+      cstVal = cstVal * smallerBitWidths + cstVal2 * smallerBitWidths2;
+      smallerBitWidths = std::min(smallerBitWidths, smallerBitWidths2);
+      cstVal /= smallerBitWidths;
       auto NewGEPIdxs = GetIdxsForTyFromOffset(
           M.getDataLayout(), Builder, OtherGEP->getSourceElementType(),
-          OtherGEP->getResultElementType(), cstVal, dynVal, smallerBitWidths,
+          GEP->getResultElementType(), cstVal, dynVal, smallerBitWidths,
           OtherGEP->getPointerOperand());
       Idxs.append(NewGEPIdxs);
-    }
+    } else {
+      if (CstSrcLastIdxOp && CstGEPIdxOp &&
+          (CstSrcLastIdxOp->getZExtValue() + CstGEPIdxOp->getZExtValue() <
+           VecOrArraySize)) {
+        Idxs.append(OtherGEP->op_begin() + 1, OtherGEP->op_end() - 1);
+        if (CstGEPIdxOp->isZero()) {
+          Idxs.push_back(SrcLastIdxOp);
+        } else if (CstSrcLastIdxOp->isZero()) {
+          Idxs.push_back(GEPIdxOp);
+        } else {
+          Idxs.push_back(ConstantInt::get(
+              IntegerType::get(M.getContext(),
+                               clspv::PointersAre64Bit(M) &&
+                                       !OtherGEP->getType()->isStructTy()
+                                   ? 64
+                                   : 32),
+              CstGEPIdxOp->getZExtValue() + CstSrcLastIdxOp->getZExtValue()));
+        }
+      } else if (CstGEPIdxOp && CstGEPIdxOp->isZero()) {
+        Idxs.append(OtherGEP->op_begin() + 1, OtherGEP->op_end());
+      } else if (VecOrArraySize == 0) {
+        Idxs.append(OtherGEP->op_begin() + 1, OtherGEP->op_end() - 1);
+        if (CstSrcLastIdxOp && CstGEPIdxOp) {
+          Idxs.push_back(ConstantInt::get(
+              IntegerType::get(M.getContext(),
+                               clspv::PointersAre64Bit(M) &&
+                                       !OtherGEP->getType()->isStructTy()
+                                   ? 64
+                                   : 32),
+              CstGEPIdxOp->getZExtValue() + CstSrcLastIdxOp->getZExtValue()));
+        } else if (CstSrcLastIdxOp && CstSrcLastIdxOp->isZero()) {
+          Idxs.push_back(*(GEP->op_begin() + 1));
+        } else if (CstGEPIdxOp && CstGEPIdxOp->isZero()) {
+          Idxs.push_back(*(OtherGEP->op_end() - 1));
+        } else {
+          Idxs.push_back(CreateAdd(Builder, *(GEP->op_begin() + 1),
+                                   *(OtherGEP->op_end() - 1)));
+        }
+      } else {
+        uint32_t startIndex = 0;
+        SmallVector<Value *, 8> TyIdxs;
+        SmallVector<Type *, 8> Types;
+        for (uint32_t i = 0; i < OtherGEP->getNumOperands() - 1; i++) {
+          Value *op = OtherGEP->getOperand(i + 1);
+          TyIdxs.push_back(op);
+          Type *idxTy = GetElementPtrInst::getIndexedType(
+              OtherGEP->getSourceElementType(), TyIdxs);
+          Types.push_back(idxTy);
+          if (i > 0 && isa<StructType>(Types[i - 1])) {
+            startIndex = i + 1;
+          }
+          // If an unsized type appears due to a representation of a descriptor,
+          // skip the outer struct.
+          if (SizeInBits(M.getDataLayout(), idxTy) == 0) {
+            startIndex = 0;
+          }
+        }
 
-    Idxs.append(GEP->op_begin() + 2, GEP->op_end());
+        if (startIndex != 0) {
+          // We have to assume that these geps were simply split since we
+          // traversed a struct. We would not calculate an appropriate offset
+          // into a particular struct.
+          Idxs.append(OtherGEP->op_begin() + 1, OtherGEP->op_end() - 1);
+          if (CstSrcLastIdxOp && CstSrcLastIdxOp->isZero()) {
+            Idxs.push_back(GEP->getOperand(1));
+          } else {
+            Idxs.push_back(
+                Builder.CreateAdd(GEPIdxOp, *(OtherGEP->op_end() - 1)));
+          }
+        } else {
+          int64_t cstVal;
+          Value *dynVal;
+          size_t smallerBitWidths;
+          ExtractOffsetFromGEP(M.getDataLayout(), Builder, OtherGEP, cstVal,
+                               dynVal, smallerBitWidths);
+          if (CstGEPIdxOp) {
+            cstVal += CstGEPIdxOp->getZExtValue();
+          } else if (dynVal) {
+            dynVal = CreateAdd(Builder, dynVal, GEPIdxOp);
+          } else {
+            dynVal = GEPIdxOp;
+          }
+          auto NewGEPIdxs = GetIdxsForTyFromOffset(
+              M.getDataLayout(), Builder, OtherGEP->getSourceElementType(),
+              OtherGEP->getResultElementType(), cstVal, dynVal,
+              smallerBitWidths, OtherGEP->getPointerOperand());
+          Idxs.append(NewGEPIdxs);
+        }
+      }
+
+      Idxs.append(GEP->op_begin() + 2, GEP->op_end());
+    }
 
     // Struct types require i32 indexes, so fix up any constant i64s
     // that are safe to change
@@ -430,7 +535,8 @@ bool clspv::SimplifyPointerBitcastPass::runOnImplicitGEP(Module &M) const {
                    SizeInBits(DL, dest_ty) < SizeInBits(DL, source_ty)) {
           GEPBeforeLoadList.push_back(dyn_cast<LoadInst>(&I));
         } else if (auto gep = dyn_cast<GetElementPtrInst>(&I)) {
-          if (IsClspvResourceOrLocal(gep->getPointerOperand())) {
+          if (IsClspvResourceOrLocal(gep->getPointerOperand()) ||
+              gep->getResultElementType() == source_ty) {
             GEPCastList.push_back(dyn_cast<GetElementPtrInst>(&I));
           } else if (IsGVConstantGEP(gep)) {
             GEPGVList.push_back(dyn_cast<GetElementPtrInst>(&I));
@@ -503,15 +609,18 @@ bool clspv::SimplifyPointerBitcastPass::runOnImplicitGEP(Module &M) const {
         dyn_cast<GetElementPtrInst>(LoadInst->getPointerOperand());
     auto Ptr = initial_gep->getPointerOperand();
 
-    uint64_t cstVal;
+    int64_t cstVal;
     Value *dynVal;
     size_t smallerBitWidths;
     ExtractOffsetFromGEP(M.getDataLayout(), Builder, initial_gep, cstVal,
                          dynVal, smallerBitWidths);
-    auto newBitWidths = SizeInBits(DL, Ty);
+    int64_t newBitWidths = SizeInBits(DL, Ty);
 
-    assert(smallerBitWidths > newBitWidths);
-    cstVal *= smallerBitWidths / newBitWidths;
+    cstVal *= smallerBitWidths;
+    if (cstVal < newBitWidths) {
+      continue;
+    }
+    cstVal /= newBitWidths;
     if (dynVal) {
       dynVal = CreateMul(Builder, smallerBitWidths / newBitWidths, dynVal);
     }
@@ -540,7 +649,7 @@ bool clspv::SimplifyPointerBitcastPass::runOnImplicitGEP(Module &M) const {
     auto ptr = gep->getPointerOperand();
     auto ty = InferType(ptr, M.getContext(), &type_cache);
     IRBuilder<> Builder{gep};
-    uint64_t cstVal;
+    int64_t cstVal;
     Value *dynVal;
     size_t smallerBitWidths;
     ExtractOffsetFromGEP(DL, Builder, gep, cstVal, dynVal, smallerBitWidths);
@@ -560,7 +669,7 @@ bool clspv::SimplifyPointerBitcastPass::runOnImplicitGEP(Module &M) const {
     auto ptr = gep->getPointerOperand();
     auto ty = InferType(ptr, M.getContext(), &type_cache);
     IRBuilder<> Builder{gep};
-    uint64_t cstVal;
+    int64_t cstVal;
     Value *dynVal;
     size_t smallerBitWidths;
     ExtractOffsetFromGEP(DL, Builder, gep, cstVal, dynVal, smallerBitWidths);
@@ -631,18 +740,18 @@ bool clspv::SimplifyPointerBitcastPass::runOnImplicitCasts(Module &M) const {
     } else {
       src_ty = src_gep->getResultElementType();
       src = src_gep;
-      uint64_t CstVal;
+      int64_t CstVal;
       Value *DynVal;
       size_t SmallerBitWidths;
       ExtractOffsetFromGEP(DL, Builder, inst_gep, CstVal, DynVal,
                            SmallerBitWidths);
 
       if (DynVal == nullptr &&
-          GoThroughTypeAtOffset(DL, Builder, src_ty, nullptr,
+          GoThroughTypeAtOffset(DL, Builder, src_ty, src_ty, nullptr,
                                 CstVal * SmallerBitWidths, nullptr) != 0) {
         src = src_gep->getPointerOperand();
         src_ty = inst_gep->getSourceElementType();
-        uint64_t srcCstVal;
+        int64_t srcCstVal;
         Value *srcDynVal;
         size_t srcSmallerBitWidths;
         ExtractOffsetFromGEP(DL, Builder, src_gep, srcCstVal, srcDynVal,
@@ -691,14 +800,14 @@ bool clspv::SimplifyPointerBitcastPass::runOnUpgradeableConstantCasts(
 
   struct UpgradeInfo {
     Instruction *inst;
-    uint64_t cst;
+    int64_t cst;
     Value *val;
     size_t smallerBitWidth;
     Type *dest_ty;
     GetElementPtrInst *gep;
   };
   auto gepIndicesCanBeUpgradedTo = [&DL, &M](Type *ty, GetElementPtrInst *gep,
-                                             uint64_t &cstVal, Value *&dynVal,
+                                             int64_t &cstVal, Value *&dynVal,
                                              size_t &smallerBitWidths) {
     if (gep->hasAllConstantIndices()) {
       // should not be used as all indices are constant
@@ -710,10 +819,10 @@ bool clspv::SimplifyPointerBitcastPass::runOnUpgradeableConstantCasts(
         return false;
       }
     } else {
-      // if gep contains dynamic indices, only consider i8 gep with and look for
-      // mul and shl composing the single indice.
-      if (gep->getSourceElementType() != Type::getInt8Ty(M.getContext()) &&
-          gep->getNumIndices() == 1) {
+      // if gep contains dynamic indices, only consider i8 gep width and look
+      // for mul and shl composing the single indice.
+      if (gep->getSourceElementType() != Type::getInt8Ty(M.getContext()) ||
+          gep->getNumIndices() != 1) {
         return false;
       }
       cstVal = 0;
@@ -789,7 +898,7 @@ bool clspv::SimplifyPointerBitcastPass::runOnUpgradeableConstantCasts(
           if (IsGVConstantGEP(gep))
             continue;
 
-          uint64_t cstVal;
+          int64_t cstVal;
           Value *dynVal;
           size_t smallerBitWidths;
 
@@ -867,7 +976,7 @@ bool clspv::SimplifyPointerBitcastPass::runOnUpgradeableConstantCasts(
                 continue;
               }
               auto gep = dyn_cast<GetElementPtrInst>(value);
-              uint64_t cstVal;
+              int64_t cstVal;
               Value *dynVal;
               size_t smallerBitWidths;
               if (gep == nullptr ||
@@ -892,7 +1001,7 @@ bool clspv::SimplifyPointerBitcastPass::runOnUpgradeableConstantCasts(
 
   for (auto GEPInfo : GEPsDefiningPHIsWorklist) {
     auto gep = dyn_cast<GetElementPtrInst>(GEPInfo.inst);
-    uint64_t cst = GEPInfo.cst;
+    int64_t cst = GEPInfo.cst;
     Value *val = GEPInfo.val;
     size_t smallerBitWidths = GEPInfo.smallerBitWidth;
     Type *dest_ty = GEPInfo.dest_ty;
@@ -921,7 +1030,7 @@ bool clspv::SimplifyPointerBitcastPass::runOnUpgradeableConstantCasts(
   DenseSet<Instruction *> ToBeRemoved;
   for (auto GEPInfo : Worklist) {
     Instruction *I = GEPInfo.inst;
-    uint64_t cst = GEPInfo.cst;
+    int64_t cst = GEPInfo.cst;
     Value *val = GEPInfo.val;
     size_t smallerBitWidths = GEPInfo.smallerBitWidth;
     Type *dest_ty = GEPInfo.dest_ty;
@@ -1088,7 +1197,7 @@ bool clspv::SimplifyPointerBitcastPass::runOnPHIFromGEP(Module &M) const {
     Type *Ty = pair.second;
 
     IRBuilder<> Builder{gep};
-    uint64_t CstVal;
+    int64_t CstVal;
     Value *DynVal;
     size_t SmallerBitWidths;
     ExtractOffsetFromGEP(DL, Builder, gep, CstVal, DynVal, SmallerBitWidths);
@@ -1113,9 +1222,9 @@ bool clspv::SimplifyPointerBitcastPass::runOnPHIFromGEP(Module &M) const {
     for (int i = 0; i < Steps + 1; i++) {
       Idxs.push_back(B.getInt32(0));
     }
-    auto new_gep = GetElementPtrInst::Create(
-        gep->getResultElementType(), gep, Idxs, "",
-        gep->getNextNonDebugInstruction()->getIterator());
+    auto new_gep =
+        GetElementPtrInst::Create(gep->getResultElementType(), gep, Idxs, "",
+                                  gep->getNextNode()->getIterator());
     for (unsigned i = 0; i < phi->getNumIncomingValues(); i++) {
       if (phi->getIncomingValue(i) != gep) {
         continue;

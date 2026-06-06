@@ -19,6 +19,7 @@
 #include "Builtins.h"
 #include "BuiltinsEnum.h"
 #include "Passes.h"
+#include "clspv/AddressSpace.h"
 #include "clspv/Option.h"
 
 #include <sstream>
@@ -380,6 +381,10 @@ static llvm::cl::opt<bool> uniform_workgroup_size(
     "uniform-workgroup-size", llvm::cl::init(false),
     llvm::cl::desc("Assume all workgroups are uniformly sized."));
 
+static llvm::cl::opt<bool> uniform_work_group_size(
+    "cl-uniform-work-group-size", llvm::cl::init(false),
+    llvm::cl::desc("Assume all workgroups are uniformly sized."));
+
 static llvm::cl::opt<bool>
     cl_kernel_arg_info("cl-kernel-arg-info", llvm::cl::init(false),
                        llvm::cl::desc("Produce kernel argument info."));
@@ -438,6 +443,26 @@ static llvm::cl::opt<bool> cl_mad_enable(
 static llvm::cl::opt<bool> cl_arm_integer_dot_product(
     "cl-arm-integer-dot-product", llvm::cl::init(false),
     llvm::cl::desc("Enable to cl_arm_integer_dot_product extension."));
+
+static llvm::cl::opt<bool> no_subgroup_ifp(
+    "cl-no-subgroup-ifp", llvm::cl::init(false),
+    llvm::cl::desc("Indicate that kernels in this program do not require "
+                   "sub-groups to make independent forward progress"));
+
+static llvm::cl::opt<bool>
+    untyped_pointers("untyped-pointers", llvm::cl::init(false),
+                     llvm::cl::desc("Enable SPV_KHR_untyped_pointers"));
+
+static llvm::cl::list<clspv::Option::SpvKhrFma> spv_khr_fma(
+    "spv-khr-fma",
+    llvm::cl::desc("Enable SPV_KHR_fma for a floating point type"),
+    llvm::cl::CommaSeparated, llvm::cl::ZeroOrMore,
+    llvm::cl::values(clEnumValN(clspv::Option::SpvKhrFma::fp16, "16",
+                                "Enable SPV_KHR_fma for fp16")),
+    llvm::cl::values(clEnumValN(clspv::Option::SpvKhrFma::fp32, "32",
+                                "Enable SPV_KHR_fma for fp32")),
+    llvm::cl::values(clEnumValN(clspv::Option::SpvKhrFma::fp64, "64",
+                                "Enable SPV_KHR_fma for fp64")));
 
 } // namespace
 
@@ -534,12 +559,17 @@ bool NativeMath() { return cl_native_math; }
 std::set<clspv::Builtins::BuiltinType> UseNativeBuiltins() {
   return use_native_builtins;
 }
+void AddUseNativeBuiltins(clspv::Builtins::BuiltinType builtin) {
+  use_native_builtins.insert(builtin);
+}
 
 bool FP16() { return fp16; }
 bool FP64() { return fp64; }
 
 bool ArmNonUniformWorkGroupSize() { return cl_arm_non_uniform_work_group_size; }
-bool UniformWorkgroupSize() { return uniform_workgroup_size; }
+bool UniformWorkgroupSize() {
+  return uniform_workgroup_size || uniform_work_group_size;
+}
 
 bool KernelArgInfo() { return cl_kernel_arg_info; }
 
@@ -571,6 +601,48 @@ uint32_t PrintfBufferSize() { return printf_buffer_size; }
 bool ClMadEnable() { return cl_mad_enable; }
 
 bool ArmIntegerDotProduct() { return cl_arm_integer_dot_product; }
+
+bool UntypedPointers() { return untyped_pointers; }
+
+bool UntypedPointerAddressSpace(unsigned aspace) {
+  if (!UntypedPointers()) {
+    return false;
+  }
+
+  switch (aspace) {
+  case AddressSpace::Global:
+  case AddressSpace::PushConstant:
+  case AddressSpace::Uniform:
+  case AddressSpace::Constant:
+    return true;
+  case AddressSpace::Local:
+    return Option::SpvVersion() >= Option::SPIRVVersion::SPIRV_1_4;
+  default:
+    break;
+  }
+
+  return false;
+}
+
+bool SupportsFmaKHR(uint32_t scalarSizeInBits) {
+  SpvKhrFma fma;
+  switch (scalarSizeInBits) {
+  case 16:
+    fma = clspv::Option::SpvKhrFma::fp16;
+    break;
+  case 32:
+    fma = clspv::Option::SpvKhrFma::fp32;
+    break;
+  case 64:
+    fma = clspv::Option::SpvKhrFma::fp64;
+    break;
+  default:
+    return false;
+  }
+  auto begin = spv_khr_fma.begin();
+  auto end = spv_khr_fma.end();
+  return std::find(begin, end, fma) != end;
+}
 
 } // namespace Option
 } // namespace clspv

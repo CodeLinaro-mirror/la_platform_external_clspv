@@ -158,7 +158,6 @@ Function *createFunctionWithMappedTypes(Function &F,
   assert(!F.isVarArg() && "varargs not supported");
 
   auto *Wrapper = Function::Create(EquivalentFunctionTy, F.getLinkage());
-  Wrapper->setIsNewDbgInfoFormat(F.IsNewDbgInfoFormat);
   Wrapper->takeName(&F);
   Wrapper->setCallingConv(F.getCallingConv());
   Wrapper->copyAttributesFrom(&F);
@@ -373,7 +372,7 @@ Value *clspv::ThreeElementVectorLoweringPass::visitConstant(Constant &Cst) {
     return dyn_cast<Value>(&Cst);
   }
 
-  if (Cst.isZeroValue()) {
+  if (Cst.isNullValue()) {
     return Constant::getNullValue(EquivalentTy);
   }
 
@@ -404,6 +403,11 @@ Value *clspv::ThreeElementVectorLoweringPass::visitConstant(Constant &Cst) {
         dyn_cast<Constant>(visitConstant(*Vector->getOperand(0))));
 
     return ConstantVector::get(Elements);
+  }
+
+  if (auto *CFP = dyn_cast<ConstantFP>(&Cst)) {
+    // Return a splat of the original value, but widened as needed.
+    return ConstantFP::get(EquivalentTy, CFP->getValueAPF());
   }
 
   if (auto *Array = dyn_cast<ConstantArray>(&Cst)) {
@@ -1127,7 +1131,6 @@ Value *clspv::ThreeElementVectorLoweringPass::convertSIMDBuiltinCall(
   Function *Fct =
       Function::Create(FunctionType::get(EquivalentReturnTy, ParamTys, false),
                        InitialFunction->getLinkage(), FunctionName);
-  Fct->setIsNewDbgInfoFormat(true);
 
   Fct->setCallingConv(InitialFunction->getCallingConv());
   Fct->copyAttributesFrom(InitialFunction);

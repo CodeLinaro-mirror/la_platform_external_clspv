@@ -420,6 +420,18 @@ struct SPIRVProducerPassImpl {
   // Lookup or create pointer type.
   //
   // Returns the SPIRVID of the pointer type.
+  // Return the pointer address space of |v|. If |v| is in
+  // GlobalConstArgumentSet, then the address space is ModuleScopePrivate.
+  unsigned GetPointerAddressSpace(Value *v) {
+    if (v->getType()->isPointerTy()) {
+      if (getGlobalConstArgSet().count(v)) {
+        return AddressSpace::ModuleScopePrivate;
+      }
+      return v->getType()->getPointerAddressSpace();
+    }
+    return 0;
+  }
+
   SPIRVID getSPIRVPointerType(Type *PtrTy, Type *DataTy);
 
   // Lookup or create function type.
@@ -441,15 +453,16 @@ struct SPIRVProducerPassImpl {
   // Returns SPIRVID once it has been created.
   SPIRVID getSPIRVType(Type *Ty, bool needs_layout);
   SPIRVID getSPIRVType(Type *Ty);
-  SPIRVID getSPIRVConstant(Constant *Cst);
+  SPIRVID getSPIRVConstant(Constant *Cst, Type *TyHint = nullptr);
   SPIRVID getSPIRVInt32Constant(uint32_t CstVal);
   SPIRVID getSPIRVInt64Constant(uint64_t CstVal);
   // Lookup SPIRVID of llvm::Value, may create Constant.
-  SPIRVID getSPIRVValue(Value *V);
+  SPIRVID getSPIRVValue(Value *V, Type *TyHint = nullptr);
 
   bool PointerRequiresLayout(unsigned aspace);
+  bool UntypedPointerStorageClass(spv::StorageClass sc);
 
-  SPIRVID getSPIRVBuiltin(spv::BuiltIn BID, spv::Capability Cap);
+  SPIRVID getSPIRVBuiltin(spv::BuiltIn BID, Type *Ty, spv::Capability Cap);
 
   void GenerateModuleInfo();
   void GenerateGlobalVar(GlobalVariable &GV);
@@ -621,6 +634,7 @@ struct SPIRVProducerPassImpl {
   //
   // Add global variable and capture entry point interface
   SPIRVID addSPIRVGlobalVariable(const SPIRVID &TypeID, spv::StorageClass SC,
+                                 const SPIRVID &DataTypeID = SPIRVID(),
                                  const SPIRVID &InitID = SPIRVID(),
                                  bool add_interface = false);
 
@@ -640,7 +654,7 @@ struct SPIRVProducerPassImpl {
   SPIRVID ChangeLayout(SPIRVID object, Type *type, bool removeLayout);
 
 private:
-  Module *module;
+  std::unique_ptr<Module> module;
 
   // Set of Capabilities required
   CapabilitySetType CapabilitySet;
@@ -866,7 +880,7 @@ bool SPIRVProducerPassImpl::runOnModule(Module &M) {
   // yet create a new SPIRVProducer for every module.. For now only
   // allow 1 call.
   assert(module == nullptr);
-  module = &M;
+  module = CloneModule(M);
   if (ShowProducerIR) {
     llvm::outs() << *module << "\n";
   }
@@ -1420,39 +1434,91 @@ void SPIRVProducerPassImpl::GenerateWorkgroupVars() {
     }
 
     auto *call = local_vars[spec_id];
-    auto *ArrayTy =
-        call->getArgOperand(ClspvOperand::kWorkgroupDataType)->getType();
-    auto *ElemTy = cast<ArrayType>(ArrayTy)->getElementType();
+
+    Type *ElemTy = nullptr;
+    SPIRVID ArrayTypeID;
+    SPIRVID PtrTypeID;
+    SPIRVID VariableID;
 
     // Generate the spec constant.
     SPIRVOperandVec Ops;
     Ops << Type::getInt32Ty(module->getContext()) << 1;
     SPIRVID ArraySizeID = addSPIRVInst<kConstants>(spv::OpSpecConstant, Ops);
 
-    // Generate the array type.
-    Ops.clear();
-    // The element type must have been created.
-    Ops << ElemTy << ArraySizeID;
+    if (Option::UntypedPointerAddressSpace(AddressSpace::Local)) {
+      auto *StructTy =
+          call->getArgOperand(ClspvOperand::kWorkgroupDataType)->getType();
+      auto *ArrayTy = cast<StructType>(StructTy)->getElementType(0);
+      ElemTy = cast<ArrayType>(ArrayTy)->getElementType();
 
-    SPIRVID ArrayTypeID = addSPIRVInst<kTypes>(spv::OpTypeArray, Ops);
+      // Generate the array type.
+      Ops.clear();
+      Ops << ElemTy << ArraySizeID;
+      ArrayTypeID = addSPIRVInst<kTypes>(spv::OpTypeArray, Ops);
 
-    Ops.clear();
-    Ops << spv::StorageClassWorkgroup << ArrayTypeID;
-    SPIRVID PtrArrayTypeID = addSPIRVInst<kTypes>(spv::OpTypePointer, Ops);
+      getTypesNeedingArrayStride().insert(
+          StrideType(static_cast<uint32_t>(
+                         GetTypeAllocSize(ElemTy, module->getDataLayout())),
+                     ArrayTypeID));
 
-    // Generate OpVariable.
-    //
-    // Ops[0] : Result Type ID
-    // Ops[1] : Storage Class
-    SPIRVID VariableID =
-        addSPIRVGlobalVariable(PtrArrayTypeID, spv::StorageClassWorkgroup);
+      // Generate the struct type.
+      Ops.clear();
+      Ops << ArrayTypeID;
+      SPIRVID StructTypeID = addSPIRVInst<kTypes>(spv::OpTypeStruct, Ops);
+
+      // Generate Block and Offset decorations for the struct.
+      Ops.clear();
+      Ops << StructTypeID << spv::DecorationBlock;
+      addSPIRVInst<kAnnotations>(spv::OpDecorate, Ops);
+
+      Ops.clear();
+      Ops << StructTypeID << 0 << spv::DecorationOffset << 0;
+      addSPIRVInst<kAnnotations>(spv::OpMemberDecorate, Ops);
+
+      PtrTypeID = getSPIRVPointerType(
+          PointerType::get(call->getContext(), AddressSpace::Local), nullptr);
+
+      // Generate the variable.
+      // TODO: should arguments be decorated with Aliased? This should be based
+      // on the input kernel, but we don't do this for any resource currently.
+      Ops.clear();
+      Ops << PtrTypeID << spv::StorageClassWorkgroup << StructTypeID;
+      VariableID = addSPIRVGlobalVariable(PtrTypeID, spv::StorageClassWorkgroup,
+                                          StructTypeID,
+                                          /* InitID = */ SPIRVID(0),
+                                          /* add_interface = */ false);
+    } else {
+      auto *ArrayTy =
+          call->getArgOperand(ClspvOperand::kWorkgroupDataType)->getType();
+      ElemTy = cast<ArrayType>(ArrayTy)->getElementType();
+
+      // Generate the array type.
+      Ops.clear();
+      // The element type must have been created.
+      Ops << ElemTy << ArraySizeID;
+
+      ArrayTypeID = addSPIRVInst<kTypes>(spv::OpTypeArray, Ops);
+
+      Ops.clear();
+      Ops << spv::StorageClassWorkgroup << ArrayTypeID;
+      PtrTypeID = addSPIRVInst<kTypes>(spv::OpTypePointer, Ops);
+
+      // Generate OpVariable.
+      //
+      // Ops[0] : Result Type ID
+      // Ops[1] : Storage Class
+      VariableID = addSPIRVGlobalVariable(PtrTypeID, spv::StorageClassWorkgroup,
+                                          /* DataTypeID = */ SPIRVID(0),
+                                          /* InitID = */ SPIRVID(0),
+                                          /* add_interface = */ false);
+    }
 
     Ops.clear();
     Ops << ArraySizeID << spv::DecorationSpecId << spec_id;
     addSPIRVInst<kAnnotations>(spv::OpDecorate, Ops);
 
-    LocalArgInfo info{VariableID,  ElemTy,         ArraySizeID,
-                      ArrayTypeID, PtrArrayTypeID, spec_id};
+    LocalArgInfo info{VariableID,  ElemTy,    ArraySizeID,
+                      ArrayTypeID, PtrTypeID, spec_id};
     LocalSpecIdInfoMap[spec_id] = info;
   }
 
@@ -1568,6 +1634,7 @@ SPIRVID SPIRVProducerPassImpl::getOpExtInstImportID() {
 
 SPIRVID SPIRVProducerPassImpl::addSPIRVGlobalVariable(const SPIRVID &TypeID,
                                                       spv::StorageClass SC,
+                                                      const SPIRVID &DataTypeID,
                                                       const SPIRVID &InitID,
                                                       bool add_interface) {
   // Generate OpVariable.
@@ -1576,13 +1643,25 @@ SPIRVID SPIRVProducerPassImpl::addSPIRVGlobalVariable(const SPIRVID &TypeID,
   // Ops[1] : Storage Class
   // Ops[2] : Initialization Value ID (optional)
 
+  const bool untyped = UntypedPointerStorageClass(SC);
   SPIRVOperandVec Ops;
   Ops << TypeID << SC;
+  if (untyped) {
+    Ops << DataTypeID;
+  }
   if (InitID.isValid()) {
     Ops << InitID;
   }
 
-  SPIRVID VID = addSPIRVInst<kGlobalVariables>(spv::OpVariable, Ops);
+  SPIRVID VID;
+  if (untyped) {
+    VID = addSPIRVInst<kGlobalVariables>(spv::OpUntypedVariableKHR, Ops);
+    if (SC == spv::StorageClassWorkgroup) {
+      addCapability(spv::CapabilityWorkgroupMemoryExplicitLayoutKHR);
+    }
+  } else {
+    VID = addSPIRVInst<kGlobalVariables>(spv::OpVariable, Ops);
+  }
 
   if (SC == spv::StorageClassInput ||
       (add_interface && SpvVersion() >= SPIRVVersion::SPIRV_1_4)) {
@@ -1709,9 +1788,31 @@ bool SPIRVProducerPassImpl::PointerRequiresLayout(unsigned aspace) {
   case AddressSpace::Global:
   case AddressSpace::Constant:
     return true;
+  case AddressSpace::Local:
+    return Option::UntypedPointerAddressSpace(aspace);
   default:
     break;
   }
+  return false;
+}
+
+bool SPIRVProducerPassImpl::UntypedPointerStorageClass(spv::StorageClass sc) {
+  if (!Option::UntypedPointers()) {
+    return false;
+  }
+
+  switch (sc) {
+  case spv::StorageClassStorageBuffer:
+  case spv::StorageClassUniform:
+  case spv::StorageClassPushConstant:
+  case spv::StorageClassPhysicalStorageBuffer:
+    return true;
+  case spv::StorageClassWorkgroup:
+    return Option::SpvVersion() >= Option::SPIRVVersion::SPIRV_1_4;
+  default:
+    break;
+  }
+
   return false;
 }
 
@@ -1719,10 +1820,39 @@ SPIRVID SPIRVProducerPassImpl::getSPIRVPointerType(Type *PtrTy, Type *DataTy) {
   if (!PtrTy->isPointerTy()) {
     return getSPIRVType(PtrTy);
   }
+
+  const auto aspace = PtrTy->getPointerAddressSpace();
+  auto canonical_aspace = aspace;
+  if (aspace == AddressSpace::Constant &&
+      !Option::ConstantArgsInUniformBuffer()) {
+    canonical_aspace = AddressSpace::Global;
+  }
+
+  if (Option::UntypedPointerAddressSpace(canonical_aspace)) {
+    auto &aspace_map = PointerTypeMap[canonical_aspace];
+    auto where = aspace_map.find(PtrTy);
+    if (where != aspace_map.end()) {
+      if (where->second[1].isValid()) {
+        return where->second[1];
+      }
+    }
+
+    addCapability(spv::CapabilityUntypedPointersKHR);
+    SPIRVOperandVec ops;
+    ops << GetStorageClass(canonical_aspace);
+    auto ptr_id = addSPIRVInst<kTypes>(spv::OpTypeUntypedPointerKHR, ops);
+
+    auto &entry = aspace_map[PtrTy];
+    if (entry.empty())
+      entry.resize(2);
+    entry[1] = ptr_id;
+
+    return ptr_id;
+  }
+
   if (!DataTy) {
     llvm_unreachable("Missing inferred type");
   }
-  const auto aspace = PtrTy->getPointerAddressSpace();
   const auto needs_layout = PointerRequiresLayout(aspace);
 
   // This might still be problematic for structures/arrays of pointers. Clspv
@@ -1737,12 +1867,6 @@ SPIRVID SPIRVProducerPassImpl::getSPIRVPointerType(Type *PtrTy, Type *DataTy) {
     if (struct_ty->isOpaque() && aspace != AddressSpace::UniformConstant) {
       return data_id;
     }
-  }
-
-  auto canonical_aspace = aspace;
-  if (aspace == AddressSpace::Constant &&
-      !Option::ConstantArgsInUniformBuffer()) {
-    canonical_aspace = AddressSpace::Global;
   }
 
   const unsigned layout_index = needs_layout ? 1 : 0;
@@ -1797,9 +1921,11 @@ SPIRVID SPIRVProducerPassImpl::getSPIRVFunctionType(FunctionType *FTy,
     if (param_ty->isPointerTy()) {
       // Generate a representative type for the parameter type.
       unsigned aspace = param_ty->getPointerAddressSpace();
-      auto *inferred_ty = ParamTys[i];
-      auto *rep_ty = ArrayType::get(inferred_ty, aspace);
-      placeholder_param_tys.push_back(rep_ty);
+      if (Option::UntypedPointerAddressSpace(aspace)) {
+        auto *inferred_ty = ParamTys[i];
+        auto *rep_ty = ArrayType::get(inferred_ty, aspace);
+        placeholder_param_tys.push_back(rep_ty);
+      }
     }
     i++;
   }
@@ -1807,8 +1933,10 @@ SPIRVID SPIRVProducerPassImpl::getSPIRVFunctionType(FunctionType *FTy,
     // Generate a representative type for the return type.
     auto *ty = CanonicalType(ptr_ty);
     unsigned aspace = ty->getPointerAddressSpace();
-    auto *rep_ty = ArrayType::get(RetTy, aspace);
-    placeholder_param_tys.push_back(rep_ty);
+    if (Option::UntypedPointerAddressSpace(aspace)) {
+      auto *rep_ty = ArrayType::get(RetTy, aspace);
+      placeholder_param_tys.push_back(rep_ty);
+    }
   }
 
   auto *placeholder_ty =
@@ -2271,7 +2399,7 @@ SPIRVID SPIRVProducerPassImpl::getSPIRVInt32Constant(uint32_t CstVal) {
   return getSPIRVValue(Cst);
 }
 
-SPIRVID SPIRVProducerPassImpl::getSPIRVConstant(Constant *C) {
+SPIRVID SPIRVProducerPassImpl::getSPIRVConstant(Constant *C, Type *TyHint) {
   ValueMapType &VMap = getValueMap();
   const bool hack_undef = clspv::Option::HackUndef();
 
@@ -2298,7 +2426,7 @@ SPIRVID SPIRVProducerPassImpl::getSPIRVConstant(Constant *C) {
 
   if (Cst->getType()->isPointerTy()) {
     auto *inferred_ty =
-        clspv::InferType(Cst, Cst->getContext(), &InferredTypeCache);
+        clspv::InferType(Cst, Cst->getContext(), &InferredTypeCache, TyHint);
     Ops << getSPIRVPointerType(Cst->getType(), inferred_ty);
   } else {
     Ops << Cst->getType();
@@ -2327,6 +2455,9 @@ SPIRVID SPIRVProducerPassImpl::getSPIRVConstant(Constant *C) {
       }
     } else {
       auto V = CI->getZExtValue();
+      if (bit_width == 16) {
+        V &= 0xFFFF;
+      }
       LiteralNum.push_back(V & 0xFFFFFFFF);
 
       if (bit_width > 32) {
@@ -2340,21 +2471,34 @@ SPIRVID SPIRVProducerPassImpl::getSPIRVConstant(Constant *C) {
   } else if (const ConstantFP *CFP = dyn_cast<ConstantFP>(Cst)) {
     uint64_t FPVal = CFP->getValueAPF().bitcastToAPInt().getZExtValue();
     Type *CFPTy = CFP->getType();
-    if (CFPTy->isFloatTy()) {
-      LiteralNum.push_back(FPVal & 0xFFFFFFFF);
-    } else if (CFPTy->isDoubleTy()) {
-      LiteralNum.push_back(FPVal & 0xFFFFFFFF);
-      LiteralNum.push_back(FPVal >> 32);
-    } else if (CFPTy->isHalfTy()) {
-      LiteralNum.push_back(FPVal & 0xFFFF);
+
+    if (auto *vecTy = dyn_cast<llvm::VectorType>(CFPTy)) {
+      // A splat over floats is represented as a ConstantFP.
+      Opcode = spv::OpConstantComposite;
+
+      Constant *scalar =
+          ConstantFP::get(vecTy->getElementType(), CFP->getValueAPF());
+      SPIRVID spirv_scalar = getSPIRVConstant(scalar);
+      auto num_elem = vecTy->getElementCount().getFixedValue();
+      while (num_elem-- > 0) {
+        Ops << spirv_scalar;
+      }
     } else {
-      CFPTy->print(errs());
-      llvm_unreachable("Implement this ConstantFP Type");
+      if (CFPTy->isFloatTy()) {
+        LiteralNum.push_back(FPVal & 0xFFFFFFFF);
+      } else if (CFPTy->isDoubleTy()) {
+        LiteralNum.push_back(FPVal & 0xFFFFFFFF);
+        LiteralNum.push_back(FPVal >> 32);
+      } else if (CFPTy->isHalfTy()) {
+        LiteralNum.push_back(FPVal & 0xFFFF);
+      } else {
+        CFPTy->print(errs());
+        llvm_unreachable("Implement this ConstantFP Type");
+      }
+
+      Opcode = spv::OpConstant;
+      Ops << LiteralNum;
     }
-
-    Opcode = spv::OpConstant;
-
-    Ops << LiteralNum;
   } else if (isa<ConstantDataSequential>(Cst) &&
              cast<ConstantDataSequential>(Cst)->isString()) {
 
@@ -2437,7 +2581,7 @@ SPIRVID SPIRVProducerPassImpl::getSPIRVConstant(Constant *C) {
     if (ConstExpr->getNumUses() == 1) {
       auto *User = *ConstExpr->user_begin();
       auto *EquivInstr = ConstExpr->getAsInstruction();
-      EquivInstr->insertBefore(dyn_cast<Instruction>(User));
+      EquivInstr->insertBefore(dyn_cast<Instruction>(User)->getIterator());
       GenerateInstruction(*EquivInstr);
       RID = VMap[EquivInstr];
     } else {
@@ -2462,14 +2606,14 @@ SPIRVID SPIRVProducerPassImpl::getSPIRVConstant(Constant *C) {
   return RID;
 }
 
-SPIRVID SPIRVProducerPassImpl::getSPIRVValue(Value *V) {
+SPIRVID SPIRVProducerPassImpl::getSPIRVValue(Value *V, Type *TyHint) {
   auto II = ValueMap.find(V);
   if (II != ValueMap.end()) {
     assert(II->second.isValid());
     return II->second;
   }
   if (Constant *Cst = dyn_cast<Constant>(V)) {
-    return getSPIRVConstant(Cst);
+    return getSPIRVConstant(Cst, TyHint);
   } else {
     llvm_unreachable("Variable not found");
   }
@@ -2540,6 +2684,7 @@ void SPIRVProducerPassImpl::GenerateSamplers() {
     auto sampler_type_id = getSPIRVPointerType(SamplerPointerTy, SamplerDataTy);
     auto sampler_var_id = addSPIRVGlobalVariable(
         sampler_type_id, spv::StorageClassUniformConstant,
+        /* DataTypeID = */ SPIRVID(0),
         /* InitId = */ SPIRVID(0), /* add_interface = */ true);
 
     SamplerLiteralToIDMap[sampler_value] = sampler_var_id;
@@ -2598,7 +2743,8 @@ void SPIRVProducerPassImpl::GenerateResourceVars() {
     case clspv::ArgKind::StorageImage:
     case clspv::ArgKind::StorageTexelBuffer:
     case clspv::ArgKind::UniformTexelBuffer:
-      type = PointerType::get(info->data_type, AddressSpace::UniformConstant);
+      type =
+          PointerType::get(module->getContext(), AddressSpace::UniformConstant);
       break;
     default:
       break;
@@ -2607,7 +2753,11 @@ void SPIRVProducerPassImpl::GenerateResourceVars() {
     const auto sc = GetStorageClassForArgKind(info->arg_kind);
 
     auto type_id = getSPIRVPointerType(type, info->data_type);
-    info->var_id = addSPIRVGlobalVariable(type_id, sc);
+    SPIRVID data_ty_id;
+    if (UntypedPointerStorageClass(sc)) {
+      data_ty_id = getSPIRVType(info->data_type, true);
+    }
+    info->var_id = addSPIRVGlobalVariable(type_id, sc, data_ty_id);
 
     // Map calls to the variable-builtin-function.
     for (auto &U : info->var_fn->uses()) {
@@ -2777,7 +2927,7 @@ void SPIRVProducerPassImpl::GenerateGlobalVar(GlobalVariable &GV) {
       // Ops[1] : Constant size for x/y/z dimension (Literal Number).
 
       // Allocate spec constants for workgroup size.
-      clspv::AddWorkgroupSpecConstants(module);
+      clspv::AddWorkgroupSpecConstants(module.get());
 
       SPIRVOperandVec Ops;
       SPIRVID result_type_id = getSPIRVType(
@@ -2836,7 +2986,7 @@ void SPIRVProducerPassImpl::GenerateGlobalVar(GlobalVariable &GV) {
     // Ops[0] : target
     // Ops[1] : decoration
     // Ops[2] : SpecId
-    auto spec_id = AllocateSpecConstant(module, SpecConstant::kWorkDim);
+    auto spec_id = AllocateSpecConstant(module.get(), SpecConstant::kWorkDim);
     Ops.clear();
     Ops << InitializerID << spv::DecorationSpecId << spec_id;
 
@@ -2871,17 +3021,18 @@ void SPIRVProducerPassImpl::GenerateGlobalVar(GlobalVariable &GV) {
     // Ops[1] : decoration
     // Ops[2] : SpecId
     //
-    auto spec_id = AllocateSpecConstant(module, SpecConstant::kGlobalOffsetX);
+    auto spec_id =
+        AllocateSpecConstant(module.get(), SpecConstant::kGlobalOffsetX);
     Ops.clear();
     Ops << x_id << spv::DecorationSpecId << spec_id;
     addSPIRVInst<kAnnotations>(spv::OpDecorate, Ops);
 
-    spec_id = AllocateSpecConstant(module, SpecConstant::kGlobalOffsetY);
+    spec_id = AllocateSpecConstant(module.get(), SpecConstant::kGlobalOffsetY);
     Ops.clear();
     Ops << y_id << spv::DecorationSpecId << spec_id;
     addSPIRVInst<kAnnotations>(spv::OpDecorate, Ops);
 
-    spec_id = AllocateSpecConstant(module, SpecConstant::kGlobalOffsetZ);
+    spec_id = AllocateSpecConstant(module.get(), SpecConstant::kGlobalOffsetZ);
     Ops.clear();
     Ops << z_id << spv::DecorationSpecId << spec_id;
     addSPIRVInst<kAnnotations>(spv::OpDecorate, Ops);
@@ -2917,7 +3068,8 @@ void SPIRVProducerPassImpl::GenerateGlobalVar(GlobalVariable &GV) {
     // Ops[0] : target
     // Ops[1] : decoration
     // Ops[2] : SpecId
-    auto spec_id = AllocateSpecConstant(module, SpecConstant::kSubgroupMaxSize);
+    auto spec_id =
+        AllocateSpecConstant(module.get(), SpecConstant::kSubgroupMaxSize);
     Ops.clear();
     Ops << InitializerID << spv::DecorationSpecId << spec_id;
 
@@ -2945,12 +3097,27 @@ void SPIRVProducerPassImpl::GenerateGlobalVar(GlobalVariable &GV) {
   const bool interface =
       (AS == AddressSpace::Private || AS == AddressSpace::ModuleScopePrivate ||
        AS == AddressSpace::Local);
+  SPIRVID data_ty_id;
+  if (Option::UntypedPointerAddressSpace(AS)) {
+    data_ty_id = getSPIRVType(GV.getValueType(), true);
+    if (AS == AddressSpace::Local) {
+      auto *StructTy = StructType::get(GV.getValueType());
+      TypesNeedingLayout.insert(StructTy);
+      data_ty_id = getSPIRVType(StructTy, true);
+
+      // Add block decoration
+      SPIRVOperandVec Ops;
+      Ops << data_ty_id << spv::DecorationBlock;
+      addSPIRVInst<kAnnotations>(spv::OpDecorate, Ops);
+    }
+  }
   auto ptr_id = getSPIRVPointerType(Ty, GV.getValueType());
 
   SPIRVID var_id;
   if (!(module_scope_constant_external_init &&
         clspv::Option::PhysicalStorageBuffers())) {
-    var_id = addSPIRVGlobalVariable(ptr_id, spvSC, InitializerID, interface);
+    var_id = addSPIRVGlobalVariable(ptr_id, spvSC, data_ty_id, InitializerID,
+                                    interface);
     if (spvSC == spv::StorageClass::StorageClassWorkgroup) {
       WorkgroupVariableSizeMap.insert(std::make_pair(
           var_id.get(),
@@ -3032,7 +3199,7 @@ void SPIRVProducerPassImpl::GenerateGlobalVar(GlobalVariable &GV) {
     } else {
       // This module scope constant is initialized from a storage buffer with
       // data provided by the host at binding 0 of the next descriptor set.
-      const uint32_t descriptor_set = TakeDescriptorIndex(module);
+      const uint32_t descriptor_set = TakeDescriptorIndex(module.get());
 
       // Reflection instruction for constant data.
       Ops << getSPIRVType(Type::getVoidTy(module->getContext()))
@@ -3053,7 +3220,7 @@ void SPIRVProducerPassImpl::GenerateGlobalVar(GlobalVariable &GV) {
       addSPIRVInst<kAnnotations>(spv::OpDecorate, Ops);
     }
   } else if (is_printf_buffer) {
-    const uint32_t descriptor_set = TakeDescriptorIndex(module);
+    const uint32_t descriptor_set = TakeDescriptorIndex(module.get());
     SPIRVOperandVec Ops;
     Ops << var_id << spv::DecorationDescriptorSet << descriptor_set;
     addSPIRVInst<kAnnotations>(spv::OpDecorate, Ops);
@@ -3258,6 +3425,20 @@ void SPIRVProducerPassImpl::GenerateModuleInfo() {
 
   if (SpvVersion() < SPIRVVersion::SPIRV_1_6 && hasIntegerDot()) {
     addSPIRVInst<kExtensions>(spv::OpExtension, "SPV_KHR_integer_dot_product");
+  }
+
+  if (Option::UntypedPointers()) {
+    // Workgroup explicit layout is required for untyped pointers in workgroup
+    // memory.
+    if (CapabilitySet.count(spv::CapabilityWorkgroupMemoryExplicitLayoutKHR)) {
+      addSPIRVInst<kExtensions>(spv::OpExtension,
+                                "SPV_KHR_workgroup_memory_explicit_layout");
+    }
+    addSPIRVInst<kExtensions>(spv::OpExtension, "SPV_KHR_untyped_pointers");
+  }
+
+  if (CapabilitySet.count(spv::CapabilityFMAKHR)) {
+    addSPIRVInst<kExtensions>(spv::OpExtension, "SPV_KHR_fma");
   }
 
   //
@@ -3638,7 +3819,7 @@ spv::Op SPIRVProducerPassImpl::GetSPIRVBinaryOpcode(Instruction &I) {
   return Map.at(I.getOpcode());
 }
 
-SPIRVID SPIRVProducerPassImpl::getSPIRVBuiltin(spv::BuiltIn BID,
+SPIRVID SPIRVProducerPassImpl::getSPIRVBuiltin(spv::BuiltIn BID, Type *Ty,
                                                spv::Capability Cap) {
   SPIRVID RID;
 
@@ -3649,9 +3830,8 @@ SPIRVID SPIRVProducerPassImpl::getSPIRVBuiltin(spv::BuiltIn BID,
   } else {
     addCapability(Cap);
 
-    auto *data_ty = IntegerType::get(module->getContext(), 32);
-    auto *ptr_ty = PointerType::get(data_ty, AddressSpace::Input);
-    auto ptr_id = getSPIRVPointerType(ptr_ty, data_ty);
+    auto *ptr_ty = PointerType::get(module->getContext(), AddressSpace::Input);
+    auto ptr_id = getSPIRVPointerType(ptr_ty, Ty);
     RID = addSPIRVGlobalVariable(ptr_id, spv::StorageClassInput);
 
     BuiltinConstantMap[BID] = RID;
@@ -3764,7 +3944,8 @@ SPIRVProducerPassImpl::GenerateClspvInstruction(CallInst *Call,
 
     SPIRVOperandVec Ops;
     Ops << getSPIRVPointerType(
-               PointerType::get(i32, GV->getType()->getPointerAddressSpace()),
+               PointerType::get(module->getContext(),
+                                GV->getType()->getPointerAddressSpace()),
                i32)
         << getSPIRVValue(GV)
         << getSPIRVInt32Constant(GV->getValueType()->getStructNumElements() - 1)
@@ -4095,7 +4276,8 @@ SPIRVProducerPassImpl::GenerateImageInstruction(CallInst *Call,
 
     SPIRVOperandVec Ops;
     Ops << getSPIRVPointerType(
-               PointerType::get(i32, GV->getType()->getPointerAddressSpace()),
+               PointerType::get(module->getContext(),
+                                GV->getType()->getPointerAddressSpace()),
                i32)
         << getSPIRVValue(GV)
         << getSPIRVInt32Constant(GV->getValueType()->getStructNumElements() - 1)
@@ -4127,15 +4309,65 @@ SPIRVProducerPassImpl::GenerateSubgroupInstruction(
                                   spv::Capability spvCap =
                                       spv::CapabilityGroupNonUniform) {
     SPIRVOperandVec Ops;
-    Ops << Call->getType() << this->getSPIRVBuiltin(spvBI, spvCap);
+    Ops << Call->getType()
+        << this->getSPIRVBuiltin(spvBI, Call->getType(), spvCap);
 
     return addSPIRVInst(spv::OpLoad, Ops);
   };
 
   spv::Op op = spv::OpNop;
   switch (FuncInfo.getType()) {
-  case Builtins::kGetSubGroupSize:
-    return loadBuiltin(spv::BuiltInSubgroupSize);
+  case Builtins::kGetSubGroupSize: {
+    // To support partial subgroups correctly (when WorkgroupSize is not a
+    // multiple of SubgroupSize), OpenCL expects the true remaining invocations
+    // for the last subgroup. Since Vulkan's spv::BuiltInSubgroupSize always
+    // returns the max hardware warp size, we compute this manually using
+    // FlatWorkgroupSize.
+    auto Int32Ty = Type::getInt32Ty(module->getContext());
+    assert(WorkgroupSizeValueID.isValid());
+
+    // 2. Extract WGSize X, Y, Z
+    SPIRVOperandVec Ops;
+    Ops << Int32Ty << WorkgroupSizeValueID << 0;
+    SPIRVID WGSizeX = addSPIRVInst(spv::OpCompositeExtract, Ops);
+
+    Ops.clear();
+    Ops << Int32Ty << WorkgroupSizeValueID << 1;
+    SPIRVID WGSizeY = addSPIRVInst(spv::OpCompositeExtract, Ops);
+
+    Ops.clear();
+    Ops << Int32Ty << WorkgroupSizeValueID << 2;
+    SPIRVID WGSizeZ = addSPIRVInst(spv::OpCompositeExtract, Ops);
+
+    // 3. Multiply X, Y, Z to get FlatWorkgroupSize
+    Ops.clear();
+    Ops << Int32Ty << WGSizeX << WGSizeY;
+    SPIRVID FlatWGSizeXY = addSPIRVInst(spv::OpIMul, Ops);
+
+    Ops.clear();
+    Ops << Int32Ty << FlatWGSizeXY << WGSizeZ;
+    SPIRVID FlatWGSize = addSPIRVInst(spv::OpIMul, Ops);
+
+    // 4. Load SubgroupId and MaxSubgroupSize
+    SPIRVID SubgroupId = loadBuiltin(spv::BuiltInSubgroupId);
+    SPIRVID MaxSubgroupSize = loadBuiltin(spv::BuiltInSubgroupSize);
+
+    // 5. SubgroupStartId = SubgroupId * MaxSubgroupSize
+    Ops.clear();
+    Ops << Int32Ty << SubgroupId << MaxSubgroupSize;
+    SPIRVID SubgroupStartId = addSPIRVInst(spv::OpIMul, Ops);
+
+    // 6. Remaining = FlatWorkgroupSize - SubgroupStartId
+    Ops.clear();
+    Ops << Int32Ty << FlatWGSize << SubgroupStartId;
+    SPIRVID Remaining = addSPIRVInst(spv::OpISub, Ops);
+
+    // 7. ActualSize = ExtInstUMin(Remaining, MaxSubgroupSize)
+    Ops.clear();
+    Ops << Call->getType() << getOpExtInstImportID()
+        << glsl::ExtInst::ExtInstUMin << Remaining << MaxSubgroupSize;
+    return addSPIRVInst(spv::OpExtInst, Ops);
+  }
   case Builtins::kGetNumSubGroups:
     return loadBuiltin(spv::BuiltInNumSubgroups);
   case Builtins::kGetSubGroupId:
@@ -4144,6 +4376,7 @@ SPIRVProducerPassImpl::GenerateSubgroupInstruction(
     return loadBuiltin(spv::BuiltInSubgroupLocalInvocationId);
 
   case Builtins::kSubGroupBroadcast:
+  case Builtins::kSubGroupNonUniformBroadcast:
     if (SpvVersion() < SPIRVVersion::SPIRV_1_5 &&
         !dyn_cast<ConstantInt>(Call->getOperand(1))) {
       llvm_unreachable("sub_group_broadcast requires constant lane Id for "
@@ -4151,6 +4384,10 @@ SPIRVProducerPassImpl::GenerateSubgroupInstruction(
     }
     addCapability(spv::CapabilityGroupNonUniformBallot);
     op = spv::OpGroupNonUniformBroadcast;
+    break;
+  case Builtins::kSubGroupBroadcastFirst:
+    addCapability(spv::CapabilityGroupNonUniformBallot);
+    op = spv::OpGroupNonUniformBroadcastFirst;
     break;
 
   case Builtins::kSubGroupAll:
@@ -4161,6 +4398,55 @@ SPIRVProducerPassImpl::GenerateSubgroupInstruction(
     addCapability(spv::CapabilityGroupNonUniformVote);
     op = spv::OpGroupNonUniformAny;
     break;
+  case Builtins::kSubGroupBallot:
+    addCapability(spv::CapabilityGroupNonUniformBallot);
+    op = spv::OpGroupNonUniformBallot;
+    break;
+  case Builtins::kSubGroupBallotFindLSB:
+    addCapability(spv::CapabilityGroupNonUniformBallot);
+    op = spv::OpGroupNonUniformBallotFindLSB;
+    break;
+  case Builtins::kSubGroupBallotFindMSB:
+    addCapability(spv::CapabilityGroupNonUniformBallot);
+    op = spv::OpGroupNonUniformBallotFindMSB;
+    break;
+  case Builtins::kSubGroupAllEqual:
+    addCapability(spv::CapabilityGroupNonUniformVote);
+    op = spv::OpGroupNonUniformAllEqual;
+    break;
+  case Builtins::kSubGroupInverseBallot:
+    addCapability(spv::CapabilityGroupNonUniformBallot);
+    op = spv::OpGroupNonUniformInverseBallot;
+    break;
+  case Builtins::kSubGroupBallotBitExtract:
+    addCapability(spv::CapabilityGroupNonUniformBallot);
+    op = spv::OpGroupNonUniformBallotBitExtract;
+    break;
+  case Builtins::kSubGroupBallotBitCount:
+  case Builtins::kSubGroupBallotInclusiveScan:
+  case Builtins::kSubGroupBallotExclusiveScan:
+    addCapability(spv::CapabilityGroupNonUniformBallot);
+    op = spv::OpGroupNonUniformBallotBitCount;
+    break;
+  case Builtins::kSubGroupElect:
+    addCapability(spv::CapabilityGroupNonUniformVote);
+    op = spv::OpGroupNonUniformElect;
+    break;
+  case Builtins::kGetSubGroupEqMask:
+    return loadBuiltin(spv::BuiltInSubgroupEqMask,
+                       spv::CapabilityGroupNonUniformBallot);
+  case Builtins::kGetSubGroupGeMask:
+    return loadBuiltin(spv::BuiltInSubgroupGeMask,
+                       spv::CapabilityGroupNonUniformBallot);
+  case Builtins::kGetSubGroupGtMask:
+    return loadBuiltin(spv::BuiltInSubgroupGtMask,
+                       spv::CapabilityGroupNonUniformBallot);
+  case Builtins::kGetSubGroupLeMask:
+    return loadBuiltin(spv::BuiltInSubgroupLeMask,
+                       spv::CapabilityGroupNonUniformBallot);
+  case Builtins::kGetSubGroupLtMask:
+    return loadBuiltin(spv::BuiltInSubgroupLtMask,
+                       spv::CapabilityGroupNonUniformBallot);
   case Builtins::kSubGroupReduceAdd:
   case Builtins::kSubGroupScanExclusiveAdd:
   case Builtins::kSubGroupScanInclusiveAdd: {
@@ -4198,6 +4484,21 @@ SPIRVProducerPassImpl::GenerateSubgroupInstruction(
     }
     break;
   }
+  case Builtins::kSubGroupShuffle:
+    addCapability(spv::CapabilityGroupNonUniformShuffle);
+    op = spv::OpGroupNonUniformShuffle;
+    break;
+  case Builtins::kSubGroupShuffleXor:
+    addCapability(spv::CapabilityGroupNonUniformShuffle);
+    op = spv::OpGroupNonUniformShuffleXor;
+    break;
+  case Builtins::kSubGroupRotate:
+    addCapability(spv::CapabilityGroupNonUniformRotateKHR);
+    // OpGroupNonUniformRotateKHR is defined by the SPV_KHR_subgroup_rotate
+    // extension,thus it needs to be explicitly enabled.
+    addSPIRVInst<kExtensions>(spv::OpExtension, "SPV_KHR_subgroup_rotate");
+    op = spv::OpGroupNonUniformRotateKHR;
+    break;
 
   case Builtins::kGetEnqueuedNumSubGroups:
   case Builtins::kGetMaxSubGroupSize:
@@ -4230,7 +4531,11 @@ SPIRVProducerPassImpl::GenerateSubgroupInstruction(
   switch (FuncInfo.getType()) {
   case Builtins::kSubGroupAny:
   case Builtins::kSubGroupAll:
-    // SPIR-V needs a bool return type for any/all.
+  case Builtins::kSubGroupElect:
+  case Builtins::kSubGroupAllEqual:
+  case Builtins::kSubGroupInverseBallot:
+  case Builtins::kSubGroupBallotBitExtract:
+    // SPIR-V needs a bool return type for any/all/elect/all_equal.
     Operands << getSPIRVType(Type::getInt1Ty(module->getContext()));
     break;
   default:
@@ -4245,16 +4550,19 @@ SPIRVProducerPassImpl::GenerateSubgroupInstruction(
   case Builtins::kSubGroupReduceAdd:
   case Builtins::kSubGroupReduceMin:
   case Builtins::kSubGroupReduceMax:
+  case Builtins::kSubGroupBallotBitCount:
     Operands << spv::GroupOperationReduce;
     break;
   case Builtins::kSubGroupScanExclusiveAdd:
   case Builtins::kSubGroupScanExclusiveMin:
   case Builtins::kSubGroupScanExclusiveMax:
+  case Builtins::kSubGroupBallotExclusiveScan:
     Operands << spv::GroupOperationExclusiveScan;
     break;
   case Builtins::kSubGroupScanInclusiveAdd:
   case Builtins::kSubGroupScanInclusiveMin:
   case Builtins::kSubGroupScanInclusiveMax:
+  case Builtins::kSubGroupBallotInclusiveScan:
     Operands << spv::GroupOperationInclusiveScan;
     break;
   default:
@@ -4280,6 +4588,61 @@ SPIRVProducerPassImpl::GenerateSubgroupInstruction(
     Ops << Call->getType() << subgroup << ConstantInt::get(Call->getType(), 1)
         << ConstantInt::get(Call->getType(), 0);
     RID = addSPIRVInst(spv::OpSelect, Ops);
+    break;
+  }
+  case Builtins::kSubGroupAllEqual: {
+    Operands << Call->getArgOperand(0);
+    auto subgroup = addSPIRVInst(op, Operands);
+    SPIRVOperandVec Ops;
+    Ops << Call->getType() << subgroup << ConstantInt::get(Call->getType(), 1)
+        << ConstantInt::get(Call->getType(), 0);
+    RID = addSPIRVInst(spv::OpSelect, Ops);
+    break;
+  }
+  case Builtins::kSubGroupInverseBallot: {
+    Operands << Call->getArgOperand(0);
+    auto subgroup = addSPIRVInst(op, Operands);
+    SPIRVOperandVec Ops;
+    Ops << Call->getType() << subgroup << ConstantInt::get(Call->getType(), 1)
+        << ConstantInt::get(Call->getType(), 0);
+    RID = addSPIRVInst(spv::OpSelect, Ops);
+    break;
+  }
+  case Builtins::kSubGroupBallotBitExtract: {
+    Operands << Call->getArgOperand(0) << Call->getArgOperand(1);
+    auto subgroup = addSPIRVInst(op, Operands);
+    SPIRVOperandVec Ops;
+    Ops << Call->getType() << subgroup << ConstantInt::get(Call->getType(), 1)
+        << ConstantInt::get(Call->getType(), 0);
+    RID = addSPIRVInst(spv::OpSelect, Ops);
+    break;
+  }
+  case Builtins::kSubGroupBallot: {
+    SPIRVOperandVec Ops;
+    Ops << getSPIRVType(Type::getInt1Ty(module->getContext()))
+        << Call->getArgOperand(0)
+        << ConstantInt::get(Call->getArgOperand(0)->getType(), 0);
+    auto cmp = addSPIRVInst(spv::OpINotEqual, Ops);
+    Ops.clear();
+    Operands << cmp;
+    RID = addSPIRVInst(op, Operands);
+    break;
+  }
+  case Builtins::kSubGroupElect: {
+    auto Int1Ty = Type::getInt1Ty(module->getContext());
+    auto Int32Ty = Type::getInt32Ty(module->getContext());
+
+    SPIRVOperandVec Ops;
+    Ops << getSPIRVType(Int1Ty)
+        << ConstantInt::get(Int32Ty, spv::ScopeSubgroup);
+
+    RID = addSPIRVInst(spv::OpGroupNonUniformElect, Ops);
+
+    SPIRVOperandVec SelectOps;
+    SelectOps << getSPIRVType(Int32Ty) << RID << ConstantInt::get(Int32Ty, 1)
+              << ConstantInt::get(Int32Ty, 0);
+
+    RID = addSPIRVInst(spv::OpSelect, SelectOps);
     break;
   }
   default:
@@ -4698,6 +5061,135 @@ SPIRVID SPIRVProducerPassImpl::GenerateInstructionFromCall(CallInst *Call) {
   case Intrinsic::fabs: {
     return GenerateFabs(Call->getOperand(0));
   }
+  case Intrinsic::minimumnum: {
+    SPIRVOperandVec Ops;
+    Ops << Call->getType() << getOpExtInstImportID()
+        << glsl::ExtInst::ExtInstFMin << Call->getArgOperand(0)
+        << Call->getArgOperand(1);
+    return addSPIRVInst(spv::OpExtInst, Ops);
+  }
+  case Intrinsic::maximumnum: {
+    SPIRVOperandVec Ops;
+    Ops << Call->getType() << getOpExtInstImportID()
+        << glsl::ExtInst::ExtInstFMax << Call->getArgOperand(0)
+        << Call->getArgOperand(1);
+    return addSPIRVInst(spv::OpExtInst, Ops);
+  }
+  case Intrinsic::memcpy: {
+    // This should only appear if untyped pointers are enabled.
+    assert(Option::UntypedPointers());
+    auto Dst = Call->getArgOperand(0);
+    auto Src = Call->getArgOperand(1);
+    auto Volatile =
+        dyn_cast<ConstantInt>(Call->getArgOperand(3))->getZExtValue();
+
+    uint32_t DstAlign = 0;
+    uint32_t SrcAlign = 0;
+    if (Call->paramHasAttr(0, Attribute::AttrKind::Alignment)) {
+      DstAlign = static_cast<uint32_t>(
+          Call->getParamAttr(0, Attribute::AttrKind::Alignment)
+              .getValueAsInt());
+    }
+    if (Call->paramHasAttr(1, Attribute::AttrKind::Alignment)) {
+      SrcAlign = static_cast<uint32_t>(
+          Call->getParamAttr(1, Attribute::AttrKind::Alignment)
+              .getValueAsInt());
+    }
+
+    SPIRVOperandVec Ops;
+    Ops << Dst << Src << Call->getArgOperand(2);
+    if (Option::SpvVersion() < Option::SPIRVVersion::SPIRV_1_4) {
+      // Before 1.4, memory operands affected both Dst and Src so use the
+      // smaller alignment.
+      uint32_t align = std::min(DstAlign, SrcAlign);
+      uint32_t memOp = 0;
+      if (Volatile)
+        memOp |= 0x1;
+      if (align != 0)
+        memOp |= 0x2;
+      Ops << memOp << align;
+    } else {
+      uint32_t DstMemOp = 0;
+      if (Volatile)
+        DstMemOp |= 0x1;
+      if (DstAlign != 0)
+        DstMemOp |= 0x2;
+
+      uint32_t SrcMemOp = 0;
+      if (Volatile)
+        SrcMemOp |= 0x1;
+      if (SrcAlign != 0)
+        SrcMemOp |= 0x2;
+
+      Ops << DstMemOp << DstAlign << SrcMemOp << SrcAlign;
+    }
+    return addSPIRVInst(spv::OpCopyMemorySized, Ops);
+  }
+  case Intrinsic::canonicalize: {
+    // canonicalize(x) {
+    //   if (fabs(x) < flt_min)
+    //     return copysign(0.0, x);
+    //   else
+    //      return x;
+    // }
+    auto val = Call->getArgOperand(0);
+    Type *InputTy = Call->getType();
+
+    auto getSameSizeIntegerTy = [](Type *FpTy) {
+      return Type::getIntNTy(FpTy->getContext(), FpTy->getScalarSizeInBits());
+    };
+    Type *IntegerTy;
+    if (auto VecTy = dyn_cast<FixedVectorType>(InputTy)) {
+      IntegerTy =
+          FixedVectorType::get(getSameSizeIntegerTy(VecTy->getElementType()),
+                               VecTy->getNumElements());
+    } else {
+      IntegerTy = getSameSizeIntegerTy(InputTy);
+    }
+
+    SPIRVOperandVec Ops;
+    Ops << IntegerTy << val;
+    auto bitcast_val = addSPIRVInst(spv::OpBitcast, Ops);
+
+    APInt sign_mask_val = APInt::getSignMask(InputTy->getScalarSizeInBits());
+    Constant *SignMask =
+        ConstantInt::get(IntegerTy->getScalarType(), sign_mask_val);
+    if (auto VecTy = dyn_cast<FixedVectorType>(InputTy)) {
+      SignMask = ConstantVector::getSplat(VecTy->getElementCount(), SignMask);
+    }
+
+    Ops.clear();
+    Ops << IntegerTy << bitcast_val << SignMask;
+    auto copysign_zero_int = addSPIRVInst(spv::OpBitwiseAnd, Ops);
+
+    Ops.clear();
+    Ops << InputTy << copysign_zero_int;
+    auto copysign_zero = addSPIRVInst(spv::OpBitcast, Ops);
+
+    auto abs_val = GenerateFabs(val);
+
+    auto flt_min_ap = llvm::APFloat::getSmallestNormalized(
+        InputTy->getScalarType()->getFltSemantics());
+    Constant *flt_min_cnst =
+        ConstantFP::get(InputTy->getScalarType(), flt_min_ap);
+    if (auto VecTy = dyn_cast<FixedVectorType>(InputTy)) {
+      flt_min_cnst =
+          ConstantVector::getSplat(VecTy->getElementCount(), flt_min_cnst);
+    }
+
+    Type *BoolTy = Type::getInt1Ty(Context);
+    if (auto VecTy = dyn_cast<FixedVectorType>(InputTy)) {
+      BoolTy = FixedVectorType::get(BoolTy, VecTy->getNumElements());
+    }
+
+    Ops.clear();
+    Ops << BoolTy << abs_val << flt_min_cnst;
+    auto cmp = addSPIRVInst(spv::OpFOrdLessThan, Ops);
+
+    Ops.clear();
+    Ops << InputTy << cmp << copysign_zero << val;
+    return addSPIRVInst(spv::OpSelect, Ops);
+  }
 
   default:
     break;
@@ -4750,12 +5242,18 @@ SPIRVID SPIRVProducerPassImpl::GenerateInstructionFromCall(CallInst *Call) {
   default: {
     glsl::ExtInst EInst = Builtins::getDirectOrIndirectExtInstEnum(func_info);
 
-    // Do not replace functions with implementations.
     if (EInst && EInst == glsl::ExtInst::ExtInstFma &&
-        !clspv::Option::UnsafeMath() && !clspv::Option::ClMadEnable() &&
-        clspv::Option::UseNativeBuiltins().count(
-            clspv::Builtins::BuiltinType::kFma) == 0 &&
-        Call->getType()->getScalarType()->isHalfTy()) {
+        clspv::Option::SupportsFmaKHR(Call->getType()->getScalarSizeInBits())) {
+      addCapability(spv::CapabilityFMAKHR);
+      SPIRVOperandVec Ops;
+      Ops << Call->getType() << Call->getOperand(0) << Call->getOperand(1)
+          << Call->getOperand(2);
+      RID = addSPIRVInst(spv::OpFmaKHR, Ops);
+    } else if (EInst && EInst == glsl::ExtInst::ExtInstFma &&
+               !clspv::Option::UnsafeMath() && !clspv::Option::ClMadEnable() &&
+               clspv::Option::UseNativeBuiltins().count(
+                   clspv::Builtins::BuiltinType::kFma) == 0 &&
+               Call->getType()->getScalarType()->isHalfTy()) {
       Type *FP16Ty = Call->getType();
 
       Type *FP32Ty = Type::getFloatTy(Context);
@@ -4786,6 +5284,7 @@ SPIRVID SPIRVProducerPassImpl::GenerateInstructionFromCall(CallInst *Call) {
       Ops << FP16Ty << fma_f32;
       RID = addSPIRVInst(spv::OpFConvert, Ops);
 
+      // Do not replace functions with implementations.
     } else if (EInst && Call->getCalledFunction()->isDeclaration()) {
       SPIRVID ExtInstImportID = getOpExtInstImportID();
 
@@ -4973,6 +5472,29 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
         }
 
         RID = addSPIRVInst(spv::OpSelect, Ops);
+      } else if (!clspv::Option::Int8Support() && Ty->isFPOrFPVectorTy() &&
+                 OpTy->isIntOrIntVectorTy(8) &&
+                 I.getOpcode() == Instruction::SIToFP) {
+        SPIRVOperandVec Ops;
+        Ops << OpTy << I.getOperand(0)
+            << getSPIRVConstant(ConstantInt::get(OpTy, 24));
+        RID = addSPIRVInst(spv::OpShiftLeftLogical, Ops);
+        Ops.clear();
+        Ops << OpTy << RID << getSPIRVConstant(ConstantInt::get(OpTy, 24));
+        RID = addSPIRVInst(spv::OpShiftRightArithmetic, Ops);
+        Ops.clear();
+        Ops << Ty << RID;
+        RID = addSPIRVInst(spv::OpConvertSToF, Ops);
+      } else if (!clspv::Option::Int8Support() && Ty->isIntOrIntVectorTy(32) &&
+                 OpTy->isIntOrIntVectorTy(8) &&
+                 I.getOpcode() == Instruction::SExt) {
+        SPIRVOperandVec Ops;
+        Ops << Ty << I.getOperand(0)
+            << getSPIRVConstant(ConstantInt::get(Ty, 24));
+        RID = addSPIRVInst(spv::OpShiftLeftLogical, Ops);
+        Ops.clear();
+        Ops << Ty << RID << getSPIRVConstant(ConstantInt::get(Ty, 24));
+        RID = addSPIRVInst(spv::OpShiftRightArithmetic, Ops);
       } else if (!clspv::Option::Int8Support() &&
                  I.getOpcode() == Instruction::Trunc && fromI32 && toI8) {
         // The SPIR-V target type is a 32-bit int.  Keep only the bottom
@@ -5296,12 +5818,11 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
       // Use pointer type with private address space for global constant.
       ResultType = PointerType::get(module->getContext(),
                                     AddressSpace::ModuleScopePrivate);
+      GlobalConstArgSet.insert(GEP);
     }
 
-    Ops << getSPIRVPointerType(ResultType, GEP->getResultElementType());
-
-    // Generate the base pointer.
-    Ops << GEP->getPointerOperand();
+    const bool untyped =
+        Option::UntypedPointerAddressSpace(ResultType->getAddressSpace());
 
     // TODO(dneto): Simplify the following?
 
@@ -5329,25 +5850,44 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
       Opcode = spv::OpPtrAccessChain;
     }
 
+    bool needs_array = false;
     if (Opcode == spv::OpPtrAccessChain) {
       // Shader validation in the SPIR-V spec requires that the base pointer to
       // OpPtrAccessChain (in StorageBuffer storage class) be decorated with
       // ArrayStride.
       auto address_space = ResultType->getAddressSpace();
-      setVariablePointersCapabilities(address_space);
       switch (GetStorageClass(address_space)) {
       case spv::StorageClassStorageBuffer:
       case spv::StorageClassPhysicalStorageBuffer:
-        // Save the type to generate an ArrayStride decoration later, but
-        // assume opaque pointers may be present so also cache the SPIRVID for
-        // the type and the stride value.
-        getTypesNeedingArrayStride().insert(StrideType(
-            static_cast<uint32_t>(GetTypeAllocSize(GEP->getSourceElementType(),
-                                                   module->getDataLayout())),
-            getSPIRVPointerType(GEP->getPointerOperand()->getType(),
-                                GEP->getSourceElementType())));
+        if (!untyped) {
+          // Save the type to generate an ArrayStride decoration later, but
+          // assume opaque pointers may be present so also cache the SPIRVID for
+          // the type and the stride value.
+          getTypesNeedingArrayStride().insert(StrideType(
+              static_cast<uint32_t>(GetTypeAllocSize(
+                  GEP->getSourceElementType(), module->getDataLayout())),
+              getSPIRVPointerType(GEP->getPointerOperand()->getType(),
+                                  GEP->getSourceElementType())));
+        } else {
+          // In order to avoid tracking multiple untyped pointers in the same
+          // storage class with different ArrayStride decorations, generate a
+          // normal access chain based on an arrayed source element type.
+          needs_array = true;
+        }
         break;
       case spv::StorageClassWorkgroup:
+        if (untyped) {
+          needs_array = true;
+        }
+        break;
+      case spv::StorageClassUniform:
+      case spv::StorageClassPushConstant:
+        if (untyped) {
+          needs_array = true;
+        } else {
+          llvm_unreachable(
+              "OpPtrAccessChain is not supported for this storage class");
+        }
         break;
       default:
         llvm_unreachable(
@@ -5355,6 +5895,23 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
         break;
       }
     }
+
+    Ops << getSPIRVPointerType(ResultType, GEP->getResultElementType());
+    if (untyped) {
+      Opcode = spv::OpUntypedAccessChainKHR;
+      SPIRVID base_type_id = getSPIRVType(GEP->getSourceElementType(), true);
+      if (needs_array) {
+        auto arrayTy = ArrayType::get(GEP->getSourceElementType(), 0);
+        base_type_id = getSPIRVType(arrayTy, true);
+      }
+      Ops << base_type_id;
+    } else if (Opcode == spv::OpPtrAccessChain) {
+      auto address_space = ResultType->getAddressSpace();
+      setVariablePointersCapabilities(address_space);
+    }
+
+    // Generate the base pointer.
+    Ops << GEP->getPointerOperand();
 
     for (auto II = GEP->idx_begin() + offset; II != GEP->idx_end(); II++) {
       Ops << *II;
@@ -5412,7 +5969,14 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
 
     // Find SPIRV instruction for parameter type.
     auto Ty = I.getType();
+    auto &GlobalConstArgSet = getGlobalConstArgSet();
     if (Ty->isPointerTy()) {
+      if (GlobalConstArgSet.count(I.getOperand(1)) ||
+          GlobalConstArgSet.count(I.getOperand(2))) {
+        Ty = PointerType::get(module->getContext(),
+                              AddressSpace::ModuleScopePrivate);
+        GlobalConstArgSet.insert(&I);
+      }
       // Selecting between pointers requires variable pointers.
       setVariablePointersCapabilities(Ty->getPointerAddressSpace());
       if (!hasVariablePointers() && !selectFromSameObject(&I)) {
@@ -5421,15 +5985,17 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
     }
 
     SPIRVID type_id;
+    Type *DataTy = Ty;
     if (Ty->isPointerTy()) {
-      auto *inferred_ty =
-          InferType(&I, module->getContext(), &InferredTypeCache);
-      type_id = getSPIRVPointerType(Ty, inferred_ty);
+      DataTy = InferType(&I, module->getContext(), &InferredTypeCache);
+      type_id = getSPIRVPointerType(Ty, DataTy);
     } else {
       type_id = getSPIRVType(Ty);
     }
 
-    Ops << type_id << I.getOperand(0) << I.getOperand(1) << I.getOperand(2);
+    Ops << type_id << getSPIRVValue(I.getOperand(0), DataTy)
+        << getSPIRVValue(I.getOperand(1), DataTy)
+        << getSPIRVValue(I.getOperand(2), DataTy);
 
     RID = addSPIRVInst(spv::OpSelect, Ops);
     break;
@@ -5794,7 +6360,8 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
     }
     break;
   }
-  case Instruction::Br: {
+  case Instruction::CondBr:
+  case Instruction::UncondBr: {
     // Branch instruction is deferred because it needs label's ID.
     BasicBlock *BrBB = I.getParent();
     if (ContinueBlocks.count(BrBB) || MergeBlocks.count(BrBB)) {
@@ -5842,10 +6409,10 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
 
     if (LD->getType()->isPointerTy()) {
       // Loading a pointer requires variable pointers.
-      setVariablePointersCapabilities(LD->getType()->getPointerAddressSpace());
+      setVariablePointersCapabilities(GetPointerAddressSpace(LD));
     }
 
-    SPIRVID PointerID = getSPIRVValue(LD->getPointerOperand());
+    SPIRVID PointerID = getSPIRVValue(LD->getPointerOperand(), LD->getType());
     // This is a hack to work around what looks like a driver bug.
     // When we're loading from the special variable holding the WorkgroupSize
     // builtin value, use an OpBitWiseAnd of the value's ID rather than
@@ -5874,12 +6441,11 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
     // TODO: Do we need to implement Optional Memory Access???
 
     auto ptr = LD->getPointerOperand();
-    auto ptr_ty = ptr->getType();
     SPIRVID result_type_id;
     if (LD->getType()->isPointerTy()) {
       result_type_id = getSPIRVType(LD->getType());
     } else {
-      auto layout = PointerRequiresLayout(ptr_ty->getPointerAddressSpace());
+      auto layout = PointerRequiresLayout(GetPointerAddressSpace(ptr));
       result_type_id = getSPIRVType(LD->getType(), layout);
     }
     SPIRVOperandVec Ops;
@@ -5907,15 +6473,14 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
     if (ST->getValueOperand()->getType()->isPointerTy()) {
       // Storing a pointer requires variable pointers.
       setVariablePointersCapabilities(
-          ST->getValueOperand()->getType()->getPointerAddressSpace());
+          GetPointerAddressSpace(ST->getValueOperand()));
     }
 
     SPIRVOperandVec Ops;
     auto ptr = ST->getPointerOperand();
-    auto ptr_ty = ptr->getType();
     auto value = ST->getValueOperand();
     auto value_ty = value->getType();
-    auto needs_layout = PointerRequiresLayout(ptr_ty->getPointerAddressSpace());
+    auto needs_layout = PointerRequiresLayout(GetPointerAddressSpace(ptr));
     if (needs_layout && (value_ty->isArrayTy() || value_ty->isStructTy())) {
       RID = ChangeLayout(getSPIRVValue(value), value_ty,
                          /* removeLayout = */ false);
@@ -5997,9 +6562,10 @@ void SPIRVProducerPassImpl::GenerateInstruction(Instruction &I) {
     const auto ConstantScopeDevice = getSPIRVInt32Constant(spv::ScopeDevice);
     Ops << ConstantScopeDevice;
 
+    // Vulkan disallows sequentially consistent.
     const auto ConstantMemorySemantics =
         getSPIRVInt32Constant(spv::MemorySemanticsUniformMemoryMask |
-                              spv::MemorySemanticsSequentiallyConsistentMask);
+                              spv::MemorySemanticsAcquireReleaseMask);
     Ops << ConstantMemorySemantics << AtomicRMW->getValOperand();
 
     RID = addSPIRVInst(opcode, Ops);
@@ -6084,9 +6650,9 @@ void SPIRVProducerPassImpl::HandleDeferredInstruction() {
       Placeholder = DeferredInsts[i].second;
     };
 
-    if (BranchInst *Br = dyn_cast<BranchInst>(Inst)) {
+    if (isa<CondBrInst>(Inst) || isa<UncondBrInst>(Inst)) {
       // Check whether this branch needs to be preceeded by merge instruction.
-      BasicBlock *BrBB = Br->getParent();
+      BasicBlock *BrBB = dyn_cast<Instruction>(Inst)->getParent();
       if (ContinueBlocks.count(BrBB)) {
         //
         // Generate OpLoopMerge.
@@ -6119,7 +6685,7 @@ void SPIRVProducerPassImpl::HandleDeferredInstruction() {
         nextDeferred();
       }
 
-      if (Br->isConditional()) {
+      if (auto *CondBr = dyn_cast_or_null<CondBrInst>(Inst)) {
         //
         // Generate OpBranchConditional.
         //
@@ -6129,26 +6695,37 @@ void SPIRVProducerPassImpl::HandleDeferredInstruction() {
         // Ops[3] ... Ops[n] = Branch weights (Literal Number)
         SPIRVOperandVec Ops;
 
-        Ops << Br->getCondition() << Br->getSuccessor(0) << Br->getSuccessor(1);
+        Ops << CondBr->getCondition() << CondBr->getSuccessor(0)
+            << CondBr->getSuccessor(1);
 
         replaceSPIRVInst(Placeholder, spv::OpBranchConditional, Ops);
 
       } else {
+        auto *UncondBr = dyn_cast<UncondBrInst>(Inst);
         //
         // Generate OpBranch.
         //
         // Ops[0] = Target Label ID
         SPIRVOperandVec Ops;
 
-        Ops << Br->getSuccessor(0);
+        Ops << UncondBr->getSuccessor(0);
 
         replaceSPIRVInst(Placeholder, spv::OpBranch, Ops);
       }
     } else if (PHINode *PHI = dyn_cast<PHINode>(Inst)) {
-      if (PHI->getType()->isPointerTy()) {
+      auto PHITy = PHI->getType();
+      auto &GlobalConstArgSet = getGlobalConstArgSet();
+      if (PHITy->isPointerTy()) {
+        for (unsigned j = 0; j < PHI->getNumIncomingValues(); j++) {
+          if (GlobalConstArgSet.count(PHI->getIncomingValue(j))) {
+            PHITy = PointerType::get(module->getContext(),
+                                     AddressSpace::ModuleScopePrivate);
+            GlobalConstArgSet.insert(PHI);
+            break;
+          }
+        }
         // OpPhi on pointers requires variable pointers.
-        setVariablePointersCapabilities(
-            PHI->getType()->getPointerAddressSpace());
+        setVariablePointersCapabilities(PHITy->getPointerAddressSpace());
         if (!hasVariablePointers() && !selectFromSameObject(PHI)) {
           setVariablePointers();
         }
@@ -6161,16 +6738,17 @@ void SPIRVProducerPassImpl::HandleDeferredInstruction() {
       // Ops[1] ... Ops[n] = (Variable ID, Parent ID) pairs
       SPIRVOperandVec Ops;
 
-      if (PHI->getType()->isPointerTy()) {
-        auto *inferred_ty =
-            InferType(PHI, module->getContext(), &InferredTypeCache);
-        Ops << getSPIRVPointerType(PHI->getType(), inferred_ty);
+      Type *TyHint = PHI->getType();
+      if (PHITy->isPointerTy()) {
+        TyHint = InferType(PHI, module->getContext(), &InferredTypeCache);
+        Ops << getSPIRVPointerType(PHITy, TyHint);
       } else {
-        Ops << PHI->getType();
+        Ops << PHITy;
       }
 
       for (unsigned j = 0; j < PHI->getNumIncomingValues(); j++) {
-        Ops << PHI->getIncomingValue(j) << PHI->getIncomingBlock(j);
+        Ops << getSPIRVValue(PHI->getIncomingValue(j), TyHint)
+            << PHI->getIncomingBlock(j);
       }
 
       replaceSPIRVInst(Placeholder, spv::OpPhi, Ops);
@@ -6241,8 +6819,7 @@ void SPIRVProducerPassImpl::HandleDeferredInstruction() {
           // variable pointers.
           if (operand_type->isPointerTy() && !IsImageType(struct_ty) &&
               !IsSamplerType(struct_ty)) {
-            auto sc =
-                GetStorageClass(operand->getType()->getPointerAddressSpace());
+            auto sc = GetStorageClass(GetPointerAddressSpace(operand));
             if (sc == spv::StorageClassStorageBuffer) {
               // Passing SSBO by reference requires variable pointers storage
               // buffer.
@@ -6403,6 +6980,7 @@ void SPIRVProducerPassImpl::WriteSPIRVBinary(
     case spv::OpReturn:
     case spv::OpFunctionEnd:
     case spv::OpCopyMemory:
+    case spv::OpCopyMemorySized:
     case spv::OpAtomicStore: {
       WriteWordCountAndOpcode(Inst);
       for (uint32_t i = 0; i < Ops.size(); i++) {
@@ -6425,6 +7003,7 @@ void SPIRVProducerPassImpl::WriteSPIRVBinary(
     case spv::OpTypeArray:
     case spv::OpTypeVector:
     case spv::OpTypeFunction:
+    case spv::OpTypeUntypedPointerKHR:
     case spv::OpString: {
       WriteWordCountAndOpcode(Inst);
       WriteResultID(Inst);
@@ -6433,11 +7012,15 @@ void SPIRVProducerPassImpl::WriteSPIRVBinary(
       }
       break;
     }
+    case spv::OpFmaKHR:
     case spv::OpFunction:
     case spv::OpFunctionParameter:
     case spv::OpAccessChain:
+    case spv::OpUntypedAccessChainKHR:
     case spv::OpPtrAccessChain:
+    case spv::OpUntypedPtrAccessChainKHR:
     case spv::OpInBoundsAccessChain:
+    case spv::OpUntypedInBoundsAccessChainKHR:
     case spv::OpUConvert:
     case spv::OpSConvert:
     case spv::OpConvertFToU:
@@ -6525,6 +7108,7 @@ void SPIRVProducerPassImpl::WriteSPIRVBinary(
     case spv::OpConstant:
     case spv::OpSpecConstant:
     case spv::OpVariable:
+    case spv::OpUntypedVariableKHR:
     case spv::OpFunctionCall:
     case spv::OpSampledImage:
     case spv::OpImageFetch:
@@ -6558,7 +7142,16 @@ void SPIRVProducerPassImpl::WriteSPIRVBinary(
     case spv::OpSUDotAccSat:
     case spv::OpGroupNonUniformAll:
     case spv::OpGroupNonUniformAny:
+    case spv::OpGroupNonUniformAllEqual:
+    case spv::OpGroupNonUniformBallot:
+    case spv::OpGroupNonUniformInverseBallot:
+    case spv::OpGroupNonUniformBallotBitExtract:
+    case spv::OpGroupNonUniformBallotBitCount:
+    case spv::OpGroupNonUniformBallotFindLSB:
+    case spv::OpGroupNonUniformBallotFindMSB:
     case spv::OpGroupNonUniformBroadcast:
+    case spv::OpGroupNonUniformBroadcastFirst:
+    case spv::OpGroupNonUniformElect:
     case spv::OpGroupNonUniformIAdd:
     case spv::OpGroupNonUniformFAdd:
     case spv::OpGroupNonUniformSMin:
@@ -6566,7 +7159,10 @@ void SPIRVProducerPassImpl::WriteSPIRVBinary(
     case spv::OpGroupNonUniformFMin:
     case spv::OpGroupNonUniformSMax:
     case spv::OpGroupNonUniformUMax:
-    case spv::OpGroupNonUniformFMax: {
+    case spv::OpGroupNonUniformFMax:
+    case spv::OpGroupNonUniformShuffle:
+    case spv::OpGroupNonUniformShuffleXor:
+    case spv::OpGroupNonUniformRotateKHR: {
       WriteWordCountAndOpcode(Inst);
       WriteOperand(Ops[0]);
       WriteResultID(Inst);
@@ -6911,7 +7507,6 @@ void SPIRVProducerPassImpl::PopulateStructuredCFGMaps() {
 
     for (auto BB : order) {
       auto terminator = BB->getTerminator();
-      auto branch = dyn_cast<BranchInst>(terminator);
       if (LI.isLoopHeader(BB)) {
         auto L = LI.getLoopFor(BB);
         BasicBlock *ContinueBB = nullptr;
@@ -6956,7 +7551,7 @@ void SPIRVProducerPassImpl::PopulateStructuredCFGMaps() {
         ContinueBlocks[BB] = ContinueBB;
         LoopMergesAndContinues.insert(MergeBB);
         LoopMergesAndContinues.insert(ContinueBB);
-      } else if (branch && branch->isConditional()) {
+      } else if (auto *cond_branch = dyn_cast_or_null<CondBrInst>(terminator)) {
         auto L = LI.getLoopFor(BB);
         bool HasBackedge = false;
         while (L && !HasBackedge) {
@@ -6969,8 +7564,8 @@ void SPIRVProducerPassImpl::PopulateStructuredCFGMaps() {
         if (!HasBackedge) {
           // Only need a merge if the branch doesn't include a loop break or
           // continue.
-          auto true_bb = branch->getSuccessor(0);
-          auto false_bb = branch->getSuccessor(1);
+          auto true_bb = cond_branch->getSuccessor(0);
+          auto false_bb = cond_branch->getSuccessor(1);
           if (!LoopMergesAndContinues.count(true_bb) &&
               !LoopMergesAndContinues.count(false_bb)) {
             // StructurizeCFG pass already manipulated CFG. Just use false block
@@ -7089,7 +7684,7 @@ void SPIRVProducerPassImpl::GenerateSpecConstantReflection() {
   uint32_t global_offset_id[3] = {kMax, kMax, kMax};
   uint32_t work_dim_id = kMax;
   uint32_t subgroup_max_size_id = kMax;
-  for (auto pair : clspv::GetSpecConstants(module)) {
+  for (auto pair : clspv::GetSpecConstants(module.get())) {
     auto kind = pair.first;
     auto id = pair.second;
 

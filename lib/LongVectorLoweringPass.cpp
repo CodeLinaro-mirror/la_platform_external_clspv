@@ -91,6 +91,7 @@ Function *getIntrinsicScalarVersion(Function &Intrinsic) {
     break;
 
   case Intrinsic::abs:
+  case Intrinsic::canonicalize:
   case Intrinsic::ceil:
   case Intrinsic::copysign:
   case Intrinsic::cos:
@@ -102,9 +103,16 @@ Function *getIntrinsicScalarVersion(Function &Intrinsic) {
   case Intrinsic::fma:
   case Intrinsic::fmuladd:
   case Intrinsic::fshl:
+  case Intrinsic::fshr:
   case Intrinsic::log:
   case Intrinsic::smax:
   case Intrinsic::umax:
+  case Intrinsic::smin:
+  case Intrinsic::umin:
+  case Intrinsic::minnum:
+  case Intrinsic::maxnum:
+  case Intrinsic::minimumnum:
+  case Intrinsic::maximumnum:
   case Intrinsic::pow:
   case Intrinsic::rint:
   case Intrinsic::sin:
@@ -115,7 +123,7 @@ Function *getIntrinsicScalarVersion(Function &Intrinsic) {
   case Intrinsic::ssub_sat:
   case Intrinsic::usub_sat: {
     SmallVector<Type *, 16> ParamTys;
-    bool Success = Intrinsic::getIntrinsicSignature(&Intrinsic, ParamTys);
+    bool Success = Intrinsic::isSignatureValid(&Intrinsic, ParamTys);
     assert(Success);
     (void)Success;
 
@@ -209,8 +217,10 @@ Function *getBIFScalarVersion(Function &Builtin) {
   case clspv::Builtins::kAsinh:
   case clspv::Builtins::kAsinpi:
   case clspv::Builtins::kAtan2:
+  case clspv::Builtins::kAtan2pi:
   case clspv::Builtins::kAtan:
   case clspv::Builtins::kAtanh:
+  case clspv::Builtins::kAtanpi:
   case clspv::Builtins::kCeil:
   case clspv::Builtins::kClamp:
   case clspv::Builtins::kClspvFract:
@@ -260,6 +270,7 @@ Function *getBIFScalarVersion(Function &Builtin) {
   case clspv::Builtins::kSpirvOp:
   case clspv::Builtins::kStep:
   case clspv::Builtins::kSqrt:
+  case clspv::Builtins::kSubGroupNonUniformBroadcast:
   case clspv::Builtins::kTan:
   case clspv::Builtins::kTanh:
   case clspv::Builtins::kTrunc: {
@@ -314,7 +325,6 @@ Function *getBIFScalarVersion(Function &Builtin) {
 
   if (ScalarFn == nullptr) {
     ScalarFn = Function::Create(FunctionTy, Builtin.getLinkage(), ScalarName);
-    ScalarFn->setIsNewDbgInfoFormat(true);
     ScalarFn->setCallingConv(Builtin.getCallingConv());
     ScalarFn->copyAttributesFrom(&Builtin);
 
@@ -512,7 +522,6 @@ Function *createFunctionWithMappedTypes(Function &F,
   assert(!F.isVarArg() && "varargs not supported");
 
   auto *Wrapper = Function::Create(EquivalentFunctionTy, F.getLinkage());
-  Wrapper->setIsNewDbgInfoFormat(true);
   Wrapper->takeName(&F);
   Wrapper->setCallingConv(F.getCallingConv());
   Wrapper->copyAttributesFrom(&F);
@@ -595,7 +604,6 @@ Value *convertOpAnyOrAllOperation(CallInst &VectorCall,
         FunctionType::get(VectorCall.getFunctionType()->getReturnType(),
                           ParamTys, false),
         OpAnyOrAllInitialFunction->getLinkage(), OpAnyOrAllFunctionName);
-    OpAnyOrAllFunction->setIsNewDbgInfoFormat(true);
 
     OpAnyOrAllFunction->setCallingConv(
         OpAnyOrAllInitialFunction->getCallingConv());
@@ -713,7 +721,7 @@ Value *clspv::LongVectorLoweringPass::visitConstant(Constant &Cst) {
   auto *EquivalentTy = getEquivalentType(Cst.getType());
   assert(EquivalentTy && "Nothing to lower.");
 
-  if (Cst.isZeroValue()) {
+  if (Cst.isNullValue()) {
     return Constant::getNullValue(EquivalentTy);
   }
 
@@ -741,6 +749,22 @@ Value *clspv::LongVectorLoweringPass::visitConstant(Constant &Cst) {
     SmallVector<Constant *, 16> Scalars;
     for (unsigned i = 0; i < Vector->getNumOperands(); ++i) {
       Scalars.push_back(dyn_cast<Constant>(visitOrSelf(Vector->getOperand(i))));
+    }
+
+    return ConstantArray::get(cast<ArrayType>(EquivalentTy), Scalars);
+  }
+
+  if (auto *CFP = dyn_cast<ConstantFP>(&Cst)) {
+    assert(isa<ArrayType>(EquivalentTy));
+    // This occurs for splats of float constants. They have vector type.
+    auto *vecTy = cast<VectorType>(Cst.getType());
+    auto num_elems = vecTy->getElementCount().getFixedValue();
+    Type *scalarTy = vecTy->getElementType();
+    const auto floatVal = CFP->getValueAPF();
+
+    SmallVector<Constant *, 16> Scalars;
+    for (decltype(num_elems) i = 0; i < num_elems; ++i) {
+      Scalars.push_back(ConstantFP::get(scalarTy, floatVal));
     }
 
     return ConstantArray::get(cast<ArrayType>(EquivalentTy), Scalars);
