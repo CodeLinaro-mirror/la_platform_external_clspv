@@ -8,14 +8,14 @@ third_party {
   license_type: NOTICE
   last_upgrade_date {
     year: 2026
-    month: 5
+    month: 7
     day: 7
   }
   homepage: "https://github.com/google/clspv"
   identifier {
     type: "Git"
     value: "https://github.com/google/clspv"
-    version: "ea7c3cd2b0e004f52c2135cc850e684a92ca4cb1"
+    version: "0f162d74eda0267f9d571a1fd640c6b89f22d7a7"
     primary_source: true
   }
 }
