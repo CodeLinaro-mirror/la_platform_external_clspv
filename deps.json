@@ -6,7 +6,7 @@
       "subrepo" : "llvm/llvm-project",
       "branch" : "main",
       "subdir" : "third_party/llvm",
-      "commit" : "665984f5b3271b54d4e97797fa7f8ad598b2106a"
+      "commit" : "140fc5aa2a0a754db87c68b2e3861c70dd94360b"
     },
     {
       "name" : "SPIRV-Headers",
